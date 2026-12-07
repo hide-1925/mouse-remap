@@ -1,0 +1,398 @@
+import struct
+import unittest
+
+from mouse_remap import engine as engine_mod
+from mouse_remap.config import parse_config_text
+from mouse_remap.engine import Engine
+from mouse_remap.hidpp import Bus, Device
+
+from .fakes import FakeChannel, FakeClock, FakeMouse, RecordingOutput
+
+CONFIG = """
+[general]
+gesture_threshold = 50
+
+[buttons]
+back = "ctrl+c"
+forward = "native"
+middle = "mouse:middle"
+
+[buttons.gesture]
+click = "task_view"
+up = "task_view"
+down = "show_desktop"
+left = "desktop_left"
+right = "desktop_right"
+
+[thumbwheel]
+mode = "actions"
+up = "prev_tab"
+down = "next_tab"
+step = 10
+
+[smartshift]
+mode = "ratchet"
+
+[wheel]
+invert = true
+
+[pointer]
+dpi = 1630
+
+[device."MX Master 4".buttons]
+back = "copy"
+"""
+
+
+def make(config=CONFIG, receiver=True, mouse=None, number=2):
+    mouse = mouse or FakeMouse()
+    clock = FakeClock()
+    out = RecordingOutput()
+    eng = Engine(parse_config_text(config, mac=False), out, clock=clock)
+    ch = FakeChannel(receiver, {number: mouse})
+    eng.add_channel(ch, receiver, "Bolt" if receiver else "BT")
+    eng.step(0)
+    return eng, ch, mouse, out, clock
+
+
+def C1B04(mouse):
+    return mouse.index_of(0x1B04)
+
+
+class SetupTest(unittest.TestCase):
+    def test_applies_profile_on_receiver(self):
+        eng, ch, mouse, out, clock = make()
+        md = eng.channels[1].devices[2]
+        self.assertTrue(md.active)
+        self.assertEqual(md.name, "MX Master 3S")
+        # ジェスチャーボタンは raw XY 付きで横取り、戻るボタンは横取りのみ
+        self.assertEqual(mouse.reporting[0x00C3], 0x11)
+        self.assertEqual(mouse.reporting[0x0053], 0x01)
+        self.assertEqual(mouse.reporting[0x0052], 0x01)
+        self.assertEqual(mouse.reporting[0x0056], 0x00)  # native
+        self.assertEqual(mouse.reporting[0x00C4], 0x00)
+        self.assertEqual(mouse.thumbwheel, [1, 0])
+        self.assertEqual(mouse.smartshift[:2], [2, 255])
+        self.assertEqual(mouse.wheel_mode, 0x06)  # 高解像度 + 反転
+        self.assertEqual(mouse.dpi, 1650)  # 一覧の中で最も近い値
+        # レシーバーの接続通知（wireless ビット）を有効にした
+        self.assertEqual(ch.registers[0x00], [0, 1, 0])
+        self.assertEqual(md.battery, (80, False))
+
+    def test_bluetooth_device(self):
+        eng, ch, mouse, out, clock = make(receiver=False, number=0xFF)
+        md = eng.channels[1].devices[0xFF]
+        self.assertTrue(md.active)
+        # BT は応答のデバイス番号が 0x00 で返るが、イベントは処理できる
+        ch.emit((bytes([0x11, 0x00, C1B04(mouse), 0x00]) + struct.pack(">H", 0x0053)).ljust(20, b"\x00"))
+        eng.step(0)
+        self.assertEqual(out.take(), [("down", "ctrl"), ("down", "char:c")])
+
+    def test_device_override_by_name(self):
+        eng, ch, mouse, out, clock = make(mouse=FakeMouse("MX Master 4"))
+        ch.buttons(2, 0x0053)
+        eng.step(0)
+        self.assertEqual(out.take(), [("down", "ctrl"), ("down", "char:c")])  # copy = ctrl+c
+
+    def test_previously_diverted_controls_are_restored(self):
+        mouse = FakeMouse()
+        mouse.reporting[0x00C4] = 0x01  # 以前のソフトが横取りしたまま
+        make(mouse=mouse)
+        self.assertEqual(mouse.reporting[0x00C4], 0x00)
+
+
+class ButtonTest(unittest.TestCase):
+    def setUp(self):
+        self.eng, self.ch, self.mouse, self.out, self.clock = make()
+
+    def test_key_combo_is_held_while_pressed(self):
+        self.ch.buttons(2, 0x0053)
+        self.eng.step(0)
+        self.assertEqual(self.out.take(), [("down", "ctrl"), ("down", "char:c")])
+        self.ch.buttons(2)
+        self.eng.step(0)
+        self.assertEqual(self.out.take(), [("up", "char:c"), ("up", "ctrl")])
+
+    def test_mouse_button_drag(self):
+        self.ch.buttons(2, 0x0052)
+        self.eng.step(0)
+        self.assertEqual(self.out.take(), [("mdown", "middle")])
+        self.ch.buttons(2)
+        self.eng.step(0)
+        self.assertEqual(self.out.take(), [("mup", "middle")])
+
+    def test_two_buttons_at_once(self):
+        self.ch.buttons(2, 0x0053)
+        self.ch.buttons(2, 0x0053, 0x0052)
+        self.ch.buttons(2, 0x0052)
+        self.ch.buttons(2)
+        self.eng.step(0)
+        self.assertEqual(
+            self.out.take(),
+            [
+                ("down", "ctrl"),
+                ("down", "char:c"),
+                ("mdown", "middle"),
+                ("up", "char:c"),
+                ("up", "ctrl"),
+                ("mup", "middle"),
+            ],
+        )
+
+    def test_gesture_click(self):
+        self.ch.buttons(2, 0x00C3)
+        self.ch.raw_xy(2, 3, -4)  # しきい値未満
+        self.ch.buttons(2)
+        self.eng.step(0)
+        self.assertEqual(self.out.take(), [("down", "cmd"), ("down", "tab"), ("up", "tab"), ("up", "cmd")])
+
+    def test_gesture_directions(self):
+        cases = {
+            (0, -60): [("down", "cmd"), ("down", "tab"), ("up", "tab"), ("up", "cmd")],  # 上
+            (0, 60): [("down", "cmd"), ("down", "char:d"), ("up", "char:d"), ("up", "cmd")],  # 下
+            (-60, 10): [
+                ("down", "ctrl"),
+                ("down", "cmd"),
+                ("down", "left"),
+                ("up", "left"),
+                ("up", "cmd"),
+                ("up", "ctrl"),
+            ],
+            (70, -20): [
+                ("down", "ctrl"),
+                ("down", "cmd"),
+                ("down", "right"),
+                ("up", "right"),
+                ("up", "cmd"),
+                ("up", "ctrl"),
+            ],
+        }
+        for (dx, dy), expected in cases.items():
+            with self.subTest(dx=dx, dy=dy):
+                self.ch.buttons(2, 0x00C3)
+                # 少しずつ動かしても 1 回だけ発火し、離してもクリックにならない
+                for _ in range(10):
+                    self.ch.raw_xy(2, dx // 10, dy // 10)
+                self.ch.buttons(2)
+                self.eng.step(0)
+                self.assertEqual(self.out.take(), expected)
+
+    def test_native_buttons_are_ignored(self):
+        self.ch.buttons(2, 0x0056)
+        self.ch.buttons(2)
+        self.eng.step(0)
+        self.assertEqual(self.out.take(), [])
+
+    def test_thumbwheel_actions(self):
+        self.ch.thumbwheel(2, -6, status=1)
+        self.ch.thumbwheel(2, -6)  # 合計 -12 → 上 1 回
+        self.ch.thumbwheel(2, 15)  # 残り -2 + 15 = +13 → 下 1 回
+        self.eng.step(0)
+        self.assertEqual(
+            self.out.take(),
+            [
+                ("down", "ctrl"),
+                ("down", "shift"),
+                ("down", "tab"),
+                ("up", "tab"),
+                ("up", "shift"),
+                ("up", "ctrl"),
+                ("down", "ctrl"),
+                ("down", "tab"),
+                ("up", "tab"),
+                ("up", "ctrl"),
+            ],
+        )
+
+    def test_keys_released_on_disconnect(self):
+        self.ch.buttons(2, 0x0053)
+        self.eng.step(0)
+        self.out.take()
+        self.ch.connection(2, False)
+        self.eng.step(0)
+        self.assertEqual(self.out.take(), [("up", "char:c"), ("up", "ctrl")])
+        self.assertFalse(self.eng.channels[1].devices[2].active)
+
+
+class ReconnectTest(unittest.TestCase):
+    def test_reconfigure_after_wake(self):
+        eng, ch, mouse, out, clock = make()
+        mouse.reset_runtime_config()
+        # 0x1D4B: status=1, request=1（設定し直してほしい）
+        ch.mouse_event(2, 0x1D4B, 0, bytes([1, 1, 1]))
+        eng.step(0)
+        self.assertEqual(mouse.reporting[0x00C3], 0)  # まだ待機中
+        clock.advance(engine_mod.RECONNECT_DELAY)
+        eng.step(0)
+        self.assertEqual(mouse.reporting[0x00C3], 0x11)
+
+    def test_receiver_connection_notification(self):
+        eng, ch, mouse, out, clock = make()
+        ch.online[2] = False
+        ch.connection(2, False)
+        eng.step(0)
+        self.assertFalse(eng.channels[1].devices[2].active)
+        mouse.reset_runtime_config()
+        ch.online[2] = True
+        ch.connection(2, True)
+        eng.step(0)
+        clock.advance(engine_mod.RECONNECT_DELAY)
+        eng.step(0)
+        self.assertTrue(eng.channels[1].devices[2].active)
+        self.assertEqual(mouse.reporting[0x00C3], 0x11)
+
+    def test_health_check_reapplies_lost_settings(self):
+        eng, ch, mouse, out, clock = make()
+        mouse.reset_runtime_config()
+        clock.advance(engine_mod.HEALTH_INTERVAL)
+        eng._health_check()
+        eng.step(0)
+        self.assertEqual(mouse.reporting[0x00C3], 0x11)
+
+    def test_health_check_marks_sleeping_device(self):
+        eng, ch, mouse, out, clock = make()
+        ch.online[2] = False
+        clock.advance(engine_mod.HEALTH_INTERVAL)
+        eng._health_check()
+        self.assertFalse(eng.channels[1].devices[2].active)
+
+    def test_event_from_unknown_slot_triggers_setup(self):
+        mouse = FakeMouse()
+        eng, ch, _, out, clock = make(mouse=mouse)
+        ch.devices[3] = FakeMouse("MX Master 4")
+        ch.online[3] = True
+        ch.buttons(3, 0x00C3)
+        eng.step(0)
+        clock.advance(engine_mod.RECONNECT_DELAY)
+        eng.step(0)
+        self.assertTrue(eng.channels[1].devices[3].active)
+        self.assertEqual(eng.channels[1].devices[3].name, "MX Master 4")
+
+    def test_shutdown_restores_native_behaviour(self):
+        eng, ch, mouse, out, clock = make()
+        eng.shutdown()
+        self.assertTrue(all(v == 0 for v in mouse.reporting.values()))
+        self.assertEqual(mouse.thumbwheel, [0, 0])
+        self.assertTrue(ch.closed)
+
+    def test_channel_death_drops_devices(self):
+        eng, ch, mouse, out, clock = make()
+        ch.on_dead()
+        eng.step(0)
+        self.assertEqual(eng.channels, {})
+
+    def test_reload_applies_new_config(self):
+        eng, ch, mouse, out, clock = make()
+        eng.config = parse_config_text("[buttons]\nforward = 'paste'\n", mac=False)
+        for c in eng.channels.values():
+            for md in c.devices.values():
+                eng._schedule(c.id, md.number, 0.0)
+        eng.step(0)
+        self.assertEqual(mouse.reporting[0x00C3], 0x00)  # ジェスチャー設定がなくなった
+        self.assertEqual(mouse.reporting[0x0056], 0x01)
+
+
+class MonitorTest(unittest.TestCase):
+    def test_monitor_diverts_everything_but_left_right(self):
+        mouse = FakeMouse()
+        clock = FakeClock()
+        eng = Engine(parse_config_text("", mac=False), RecordingOutput(), clock=clock)
+        lines = []
+        eng.monitor = lines.append
+        ch = FakeChannel(True, {1: mouse})
+        eng.add_channel(ch, True, "Bolt")
+        eng.step(0)
+        self.assertEqual(mouse.reporting[0x0050], 0)
+        self.assertEqual(mouse.reporting[0x00C4], 0x01)
+        self.assertEqual(mouse.reporting[0x00C3], 0x11)
+        ch.buttons(1, 0x00C3)
+        ch.raw_xy(1, 5, 7)
+        ch.buttons(1)
+        ch.thumbwheel(1, 3)
+        eng.step(0)
+        self.assertIn("gesture", lines[0])
+        self.assertIn("x=5, y=7", lines[1])
+        self.assertIn("+3", lines[2])
+
+
+class BusTest(unittest.TestCase):
+    def test_offline_slot_raises_unreachable(self):
+        from mouse_remap.hidpp import DeviceUnreachable
+
+        ch = FakeChannel(True, {})
+        bus = Bus(ch.write, lambda r: None)
+        ch.start(bus.feed, lambda: None)
+        with self.assertRaises(DeviceUnreachable):
+            Device(bus, 4).ping()
+
+    def test_notifications_are_not_taken_as_replies(self):
+        notes = []
+        mouse = FakeMouse()
+        ch = FakeChannel(True, {1: mouse})
+        bus = Bus(ch.write, notes.append)
+        ch.start(bus.feed, lambda: None)
+        ch.buttons(1, 0x00C3)
+        dev = Device(bus, 1)
+        self.assertEqual(dev.ping(), (4, 5))
+        self.assertEqual(len(notes), 1)
+
+    def test_dpi_list_with_range(self):
+        mouse = FakeMouse()
+        ch = FakeChannel(True, {1: mouse})
+        bus = Bus(ch.write, lambda r: None)
+        ch.start(bus.feed, lambda: None)
+        values = Device(bus, 1).dpi_list()
+        self.assertEqual(values[0], 200)
+        self.assertEqual(values[1], 250)
+        self.assertEqual(values[-1], 4000)
+
+    def test_write_error_is_unreachable(self):
+        from mouse_remap.hidpp import DeviceUnreachable
+
+        def broken(_):
+            raise OSError("gone")
+
+        bus = Bus(broken, lambda r: None)
+        with self.assertRaises(DeviceUnreachable):
+            Device(bus, 0xFF).ping()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class RunLoopTest(unittest.TestCase):
+    def test_run_loop_discovers_handles_events_and_stops(self):
+        import threading
+        import time as _time
+        import types
+
+        mouse = FakeMouse()
+        fake = FakeChannel(True, {1: mouse})
+        info = types.SimpleNamespace(key=("bolt",), is_receiver=True, label="Bolt")
+        out = RecordingOutput()
+        stop_flag = []
+        eng = Engine(
+            parse_config_text(CONFIG, mac=False),
+            out,
+            discover=lambda: [info],
+            open_channel=lambda i: fake,
+        )
+        eng.stop_requested = lambda: bool(stop_flag)
+        t = threading.Thread(target=eng.run)
+        t.start()
+        deadline = _time.time() + 5
+        while mouse.reporting[0x00C3] != 0x11 and _time.time() < deadline:
+            _time.sleep(0.02)
+        self.assertEqual(mouse.reporting[0x00C3], 0x11)
+        fake.buttons(1, 0x0053)
+        fake.buttons(1)
+        deadline = _time.time() + 5
+        while len(out.log) < 4 and _time.time() < deadline:
+            _time.sleep(0.02)
+        self.assertEqual(out.log[:2], [("down", "ctrl"), ("down", "char:c")])
+        stop_flag.append(1)
+        t.join(timeout=engine_mod.CONFIG_POLL_INTERVAL + 3)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(mouse.reporting[0x00C3], 0)  # 終了時に元に戻した
+        self.assertEqual(len(eng.channels), 0)

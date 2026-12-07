@@ -1,0 +1,334 @@
+"""コマンドライン: run（常駐） / list（一覧） / monitor（ボタン確認） / gui（設定画面） / config."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import logging.handlers
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import List, Optional
+
+from . import __version__
+from .config import ConfigError, config_dir, default_config_path, load_config, write_default_config
+from . import service
+
+log = logging.getLogger("mouse_remap")
+
+
+def setup_logging(verbose: bool, to_file: bool = True) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    root = logging.getLogger()
+    root.setLevel(level)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S")
+    if sys.stderr is not None:  # pythonw で起動したときは None
+        h = logging.StreamHandler()
+        h.setFormatter(fmt)
+        root.addHandler(h)
+    if to_file:
+        try:
+            config_dir().mkdir(parents=True, exist_ok=True)
+            fh = logging.handlers.RotatingFileHandler(
+                config_dir() / "mouse-remap.log", maxBytes=512 * 1024, backupCount=2, encoding="utf-8"
+            )
+            fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            root.addHandler(fh)
+        except OSError:
+            pass
+
+
+def _open_engine(config_path: Path, status: bool = True):
+    from .actions import PynputOutput
+    from .engine import Engine
+    from .transport import Channel, discover
+
+    config = load_config(config_path)
+
+    def open_channel(info):
+        ch = Channel(info)
+        ch.open()
+        return ch
+
+    return Engine(
+        config,
+        PynputOutput(),
+        config_path=config_path,
+        status_path=(config_dir() / "status.json") if status else None,
+        discover=discover,
+        open_channel=open_channel,
+    )
+
+
+def _warn_options_plus() -> None:
+    """Logi Options+ が動いていると設定を取り合うので知らせる。"""
+    names = ("logioptionsplus_agent", "logioptionsplus", "LogiOptionsPlus", "logi_options_plus")
+    try:
+        if sys.platform.startswith("win"):
+            out = subprocess.run(["tasklist"], capture_output=True, text=True, timeout=5).stdout
+        else:
+            out = subprocess.run(["ps", "-axo", "comm"], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return
+    low = out.lower()
+    if any(n.lower() in low for n in names):
+        log.warning(
+            "Logi Options+ が動いています。ボタン設定を取り合うことがあるので、"
+            "Options+ を終了（またはアンインストール）してから使ってください。"
+        )
+
+
+def cmd_run(args) -> int:
+    lock = service.SingleInstance()
+    if not lock.acquire():
+        log.error("mouse-remap はすでに起動しています。")
+        return 1
+    service.clear_stale_stop_request()
+    _warn_options_plus()
+    try:
+        engine = _open_engine(args.config)
+    except ConfigError as e:
+        log.error("%s", e)
+        return 2
+    log.info("設定ファイル: %s", args.config)
+    engine.stop_requested = service.consume_stop_request
+    signal.signal(signal.SIGINT, lambda *_: engine.stop())
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, lambda *_: engine.stop())
+    engine.run()
+    lock.release()
+    return 0
+
+
+def cmd_monitor(args) -> int:
+    lock = service.SingleInstance()
+    if not lock.acquire():
+        log.error("mouse-remap が動いています。先に `stop` で終了してから monitor を使ってください。")
+        return 1
+    try:
+        engine = _open_engine(args.config, status=False)
+    except ConfigError as e:
+        log.error("%s", e)
+        return 2
+    engine.config_path = None  # 監視中は設定を読み込み直さない
+    engine.monitor = lambda msg: print(msg, flush=True)
+    print("ボタンを押したり、ジェスチャーボタンを押しながらマウスを動かしたりしてください。")
+    print("表示された名前（例: gesture, haptic, 0x01A0）を設定ファイルの [buttons] に書けます。Ctrl+C で終了。")
+    signal.signal(signal.SIGINT, lambda *_: engine.stop())
+    engine.run()
+    return 0
+
+
+def cmd_list(args) -> int:
+    from .controls import cid_key, cid_label
+    from .hidpp import Bus, Device, Feature, HidppError, RECEIVER_INDEX
+    from .transport import Channel, discover
+
+    infos = discover()
+    if not infos:
+        print("Logitech のレシーバー/マウスが見つかりませんでした。")
+        print("  - Bolt/Unifying レシーバーが挿さっているか、Bluetooth で接続済みか確認してください。")
+        return 1
+    for info in infos:
+        print(f"■ {info.label}  (PID {info.pid:04X})")
+        ch = Channel(info)
+        try:
+            ch.open()
+        except Exception as e:
+            print(f"   開けませんでした: {e}")
+            continue
+        bus = Bus(ch.write, lambda r: None)
+        ch.start(bus.feed, lambda: None)
+        numbers = range(1, 7) if info.is_receiver else [RECEIVER_INDEX]
+        found = False
+        for n in numbers:
+            dev = Device(bus, n)
+            try:
+                major, minor = dev.ping(timeout=1.0)
+            except HidppError:
+                continue
+            if major < 2:
+                continue
+            found = True
+            try:
+                _print_device(dev, n, info.is_receiver, cid_key, cid_label, Feature, HidppError)
+            except HidppError as e:
+                print(f"   （読み取り中にエラー: {e}）")
+        if not found:
+            print("   接続中のマウスがありません（マウスを動かして起こしてから、もう一度試してください）")
+        ch.close()
+    return 0
+
+
+def _print_device(dev, n, via_receiver, cid_key, cid_label, Feature, HidppError) -> None:
+    name = dev.name() if dev.has(Feature.DEVICE_NAME) else "(名前不明)"
+    slot = f"スロット {n}" if via_receiver else "Bluetooth"
+    print(f"   ● {name}  [{slot}]")
+    try:
+        battery = dev.battery()
+        if battery:
+            print(f"     バッテリー: {battery[0]}%{'（充電中）' if battery[1] else ''}")
+    except HidppError:
+        pass
+    if dev.has(Feature.REPROG_CONTROLS_V4):
+        print("     ボタン（設定ファイルでの名前 / 番号 / 説明）:")
+        for c in dev.controls():
+            marks = []
+            if not c.divertable:
+                marks.append("割り当て不可")
+            if c.raw_xy:
+                marks.append("ジェスチャー可")
+            extra = f"  ({', '.join(marks)})" if marks else ""
+            print(f"       {cid_key(c.cid):<16} 0x{c.cid:04X}  {cid_label(c.cid)}{extra}")
+    else:
+        print("     このデバイスはボタンの割り当てに対応していません")
+    print(f"     サムホイール: {'あり' if dev.has(Feature.THUMB_WHEEL) else 'なし'}")
+    try:
+        ss = dev.get_smartshift()
+        if ss:
+            mode = "フリースピン固定" if ss.mode == 1 else ("常にラチェット" if ss.threshold >= 255 else f"SmartShift（しきい値 {ss.threshold}）")
+            print(f"     SmartShift: {mode}")
+    except HidppError:
+        pass
+    try:
+        dpi = dev.get_dpi()
+        if dpi:
+            choices = dev.dpi_list()
+            rng = f"（{choices[0]}〜{choices[-1]}）" if choices else ""
+            print(f"     DPI: {dpi}{rng}")
+    except HidppError:
+        pass
+
+
+def cmd_config(args) -> int:
+    path: Path = args.config
+    if not path.exists():
+        write_default_config(path)
+        print(f"設定ファイルを作成しました: {path}")
+    else:
+        print(path)
+    if args.open:
+        open_in_editor(path)
+    return 0
+
+
+def open_in_editor(path: Path) -> None:
+    if sys.platform.startswith("win"):
+        os.startfile(str(path))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-t", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
+
+
+def cmd_check(args) -> int:
+    try:
+        load_config(args.config)
+    except ConfigError as e:
+        print(f"エラー: {e}")
+        return 2
+    print("設定ファイルに問題はありません。")
+    return 0
+
+
+def cmd_start(args) -> int:
+    if service.is_running():
+        print("mouse-remap はすでに起動しています。")
+        return 0
+    service.start_background()
+    for _ in range(25):
+        time.sleep(0.2)
+        if service.is_running():
+            print("mouse-remap を起動しました（ログ: %s）" % (config_dir() / "mouse-remap.log"))
+            return 0
+    print("起動を確認できませんでした。ログを確認してください: %s" % (config_dir() / "mouse-remap.log"))
+    return 1
+
+
+def cmd_stop(args) -> int:
+    if not service.is_running():
+        print("mouse-remap は起動していません。")
+        return 0
+    if service.request_stop():
+        print("mouse-remap を終了しました。")
+        return 0
+    print("終了を確認できませんでした。")
+    return 1
+
+
+def cmd_autostart(args) -> int:
+    if args.state == "on":
+        service.set_autostart(True)
+        print("ログイン時に自動で起動するように設定しました。")
+    elif args.state == "off":
+        service.set_autostart(False)
+        print("自動起動を解除しました。")
+    else:
+        print("自動起動: " + ("オン" if service.autostart_enabled() else "オフ"))
+    return 0
+
+
+def cmd_gui(args) -> int:
+    from .gui import run_gui
+
+    return run_gui(args.config)
+
+
+def _safe_stdio() -> None:
+    """表示できない文字があっても落ちないようにする（英語版 Windows でリダイレクトした場合など）。"""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    _safe_stdio()
+    parser = argparse.ArgumentParser(
+        prog="mouse_remap",
+        description="Logitech MX Master などのボタン割り当てツール（Logi Options+ の代わり）",
+    )
+    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--config", type=Path, default=default_config_path(), help="設定ファイルの場所")
+    parser.add_argument("-v", "--verbose", action="store_true", help="詳しいログを出す")
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("run", help="常駐して割り当てを有効にする（既定）")
+    sub.add_parser("list", help="接続中のマウスと、割り当てできるボタンを表示する")
+    sub.add_parser("monitor", help="押したボタンの名前を表示する（設定を作るとき用）")
+    sub.add_parser("gui", help="設定画面を開く")
+    sub.add_parser("start", help="常駐をバックグラウンドで開始する")
+    sub.add_parser("stop", help="常駐を終了する（横取りしたボタンは元に戻る）")
+    p = sub.add_parser("autostart", help="ログイン時の自動起動を設定する")
+    p.add_argument("state", nargs="?", choices=["on", "off", "status"], default="status")
+    p = sub.add_parser("config", help="設定ファイルの場所を表示する（なければ作る）")
+    p.add_argument("--open", action="store_true", help="エディターで開く")
+    sub.add_parser("check", help="設定ファイルの書き方を確認する")
+    args = parser.parse_args(argv)
+    command = args.command or "run"
+
+    setup_logging(args.verbose, to_file=command == "run")
+    handlers = {
+        "run": cmd_run,
+        "list": cmd_list,
+        "monitor": cmd_monitor,
+        "gui": cmd_gui,
+        "start": cmd_start,
+        "stop": cmd_stop,
+        "autostart": cmd_autostart,
+        "config": cmd_config,
+        "check": cmd_check,
+    }
+    try:
+        return handlers[command](args)
+    except ImportError as e:
+        log.error("必要なライブラリがありません: %s\n  pip install -r requirements.txt を実行してください。", e)
+        return 3
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

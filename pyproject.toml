@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mouse-remap"
+version = "0.1.0"
+description = "Logitech MX Master などのボタン割り当てツール（Logi Options+ の代替）"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "hidapi>=0.14",
+    "pynput>=1.7.6",
+    'tomli>=1.1; python_version < "3.11"',
+]
+
+[project.scripts]
+mouse-remap = "mouse_remap.cli:main"
+
+[tool.setuptools]
+packages = ["mouse_remap"]
