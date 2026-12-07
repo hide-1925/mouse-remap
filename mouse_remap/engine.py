@@ -151,6 +151,7 @@ class ManagedDevice:
     # 名前・機能の番号・ボタンの一覧など、マウスが変わらない限り同じ情報を読み終えているか。
     # スリープからの復帰では読み直さずに使い、横取りの設定だけをすぐ書き込む。
     info_ok: bool = False
+    dpi: Optional[int] = None  # いまのセンサーの DPI（ジェスチャーの距離を mm から移動量に直すため）
     thumbwheel_info: Optional[Dict[str, int]] = None
     # どれかのアプリの割り当てで横取りするボタン（標準の動作を代わりに出せるものだけ）。
     # アプリを切り替えるたびにマウスへ書き込まなくて済むよう、横取りしたままにする。
@@ -390,6 +391,11 @@ class Engine:
                     md.battery = dev.battery()
                 except HidppError:
                     md.battery = None
+                if not (md.base_profile and md.base_profile.dpi):
+                    try:
+                        md.dpi = dev.get_dpi()
+                    except HidppError:
+                        md.dpi = None
             log.info("%s: 設定を適用しました（横取り中のボタン: %s）", md.name, self._diverted_names(md))
         except HidppError as e:
             md.error = str(e)
@@ -475,6 +481,7 @@ class Engine:
             if choices:
                 dpi = min(choices, key=lambda v: abs(v - profile.dpi))
             dev.set_dpi(dpi)
+            md.dpi = dpi
 
     def _diverted_somewhere(self, md: ManagedDevice) -> Set[int]:
         """共通やどれかのアプリの割り当てで横取りする、標準の動作を代わりに出せるボタン。"""
@@ -797,9 +804,18 @@ class Engine:
                     what = "→ 何もしない（クリックの割り当てなし）"
                 self._log_press(md, cid, f"をクリック{moved}{what}")
 
-    def _gesture_threshold(self, md: ManagedDevice) -> int:
+    def _gesture_threshold(self, md: ManagedDevice) -> float:
+        """ジェスチャーと判定する移動量（マウスの移動量の単位）。
+
+        距離（mm）で設定してあれば、いまの DPI で移動量に直す。カーソルの速さ（OS の設定）は、
+        マウスから届く移動量には関係しないので、DPI だけ見ればよい。
+        """
         profile = md.base_profile or md.profile
-        return profile.gesture_threshold if profile else 50
+        if profile is None:
+            return 50
+        if profile.gesture_distance is not None:
+            return profile.gesture_distance / 25.4 * (md.dpi or 1000)
+        return profile.gesture_threshold
 
     def _on_raw_xy(self, md: ManagedDevice, dx: int, dy: int) -> None:
         g = md.gesture
@@ -1027,6 +1043,7 @@ class Engine:
                         "via": ch.label,
                         "active": md.active,
                         "battery": md.battery[0] if md.battery else None,
+                        "dpi": md.dpi,
                         "error": md.error,
                         "controls": [
                             {

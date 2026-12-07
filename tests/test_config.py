@@ -16,7 +16,8 @@ from mouse_remap.config import (
 from mouse_remap.gui import (
     gestures_off,
     gestures_switch_value,
-    threshold_hint,
+    current_dpi,
+    gesture_distance_mm,
     action_to_display,
     app_candidates,
     button_names,
@@ -406,9 +407,23 @@ class GestureConfigTest(unittest.TestCase):
         self.assertFalse(gestures_switch_value(True, False, app_mode=True))
         self.assertTrue(gestures_switch_value(False, True, app_mode=True))
 
-    def test_threshold_hint(self):
-        self.assertTrue(threshold_hint(50, 0).startswith("約 1.3 mm（DPI 1000 のとき）"))
-        self.assertTrue(threshold_hint(160, 4000).startswith("約 1.0 mm（DPI 4000）"))
+    def test_gesture_distance(self):
+        profile = parse_config_text("[general]\ngesture_distance = 2.5\n", mac=False).profile_for("x")
+        self.assertEqual(profile.gesture_distance, 2.5)
+        self.assertIsNone(parse_config_text("", mac=False).profile_for("x").gesture_distance)
+        self.assertEqual(parse_config_text(default_config_text(False), mac=False).profile_for("x").gesture_distance, 1.5)
+        for bad in ("0", "50", '"2mm"', "true"):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                parse_config_text(f"[general]\ngesture_distance = {bad}\n", mac=False)
+
+    def test_gui_distance_from_old_setting(self):
+        self.assertEqual(gesture_distance_mm({"gesture_distance": 2}, 4000), 2.0)
+        self.assertEqual(gesture_distance_mm({"gesture_threshold": 50}, 1000), 1.3)  # 古い形式は DPI で直す
+        self.assertEqual(gesture_distance_mm({"gesture_threshold": 160}, 4000), 1.0)
+        self.assertEqual(gesture_distance_mm({}, 0), 1.3)
+        self.assertEqual(current_dpi([{"dpi": None}, {"dpi": 1600}], 800), 1600)
+        self.assertEqual(current_dpi([], 800), 800)
+        self.assertEqual(current_dpi([], 0), 1000)
 
     def test_button_names_see_diagonals(self):
         self.assertTrue(dict(button_names({"buttons": {"0x0123": {"down_left": "copy"}}}, []))["0x0123"])

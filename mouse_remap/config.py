@@ -23,6 +23,7 @@ APP_NAME = "mouse-remap"
 MAIN_DIRECTIONS = ("up", "down", "left", "right")
 DIAGONAL_DIRECTIONS = ("up_left", "up_right", "down_left", "down_right")
 GESTURE_DIRECTIONS = MAIN_DIRECTIONS + DIAGONAL_DIRECTIONS
+GESTURE_DISTANCE_RANGE = (0.2, 30)  # mm
 GESTURES_SWITCH = "gestures"  # false にすると、そのボタンではジェスチャーを使わない（押したままドラッグできる）
 BUTTON_KEYS = ("click",) + GESTURE_DIRECTIONS + (GESTURES_SWITCH,)
 
@@ -90,7 +91,8 @@ class Profile:
     wheel_invert: Optional[bool] = None
     wheel_smooth: Optional[bool] = None
     dpi: int = 0  # 0 = 変更しない
-    gesture_threshold: int = 50
+    gesture_threshold: int = 50  # 旧形式: マウスの移動量（DPI によって距離が変わる）
+    gesture_distance: Optional[float] = None  # ジェスチャーが効き始める距離（mm）。書いてあればこちらを使う
     show_gesture: bool = True  # ジェスチャーの向きと動作を画面に出す（Windows）
 
 
@@ -171,6 +173,11 @@ def build_profile(data: Dict[str, Any], mac: Optional[bool] = None) -> Profile:
 
     general = data.get("general", {})
     profile.gesture_threshold = _int(general, "gesture_threshold", 50, "general", 5, 2000)
+    if "gesture_distance" in general:
+        distance = general["gesture_distance"]
+        if isinstance(distance, bool) or not isinstance(distance, (int, float)) or not GESTURE_DISTANCE_RANGE[0] <= distance <= GESTURE_DISTANCE_RANGE[1]:
+            raise ConfigError(f"general.gesture_distance: {GESTURE_DISTANCE_RANGE[0]}〜{GESTURE_DISTANCE_RANGE[1]} の数（mm）で書いてください")
+        profile.gesture_distance = float(distance)
     show = _bool_or_none(general, "show_gesture", "general")
     profile.show_gesture = True if show is None else show
     macros = parse_macros(data.get("macros", {}), mac)
@@ -460,8 +467,8 @@ def default_config_text(mac: bool) -> str:
 #   "macro:名前"    下の [macros] に書いたマクロ（複数の動作を順番に実行）
 
 [general]
-# ジェスチャーと判定するまでの移動量（小さいほど敏感。DPI 1000 なら 40 で約 1 mm）
-gesture_threshold = 50
+# ジェスチャーが効き始める距離（mm）。マウスを実際に動かす距離で、カーソルの速さや DPI を変えても変わりません
+gesture_distance = 1.5
 # ジェスチャーを認識したら、向き（上下左右・斜め）と動作を画面に表示する（Windows）
 show_gesture = true
 
