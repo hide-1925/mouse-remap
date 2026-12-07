@@ -150,6 +150,28 @@ def _mac_foreground_info() -> Optional[Tuple[str, int]]:
     return None
 
 
+def _mac_workspace_info() -> Optional[Tuple[str, int]]:
+    """OS が「いま使っているアプリ」としているもの（NSWorkspace）。
+
+    Cocoa のイベントループが動いているプロセス（設定画面）でだけ正確なので、設定画面から使う。
+    名前は常駐側と同じになるよう、ウィンドウの一覧の名前を優先する。
+    """
+    from AppKit import NSWorkspace  # pynput が依存している pyobjc に含まれる
+
+    app = NSWorkspace.sharedWorkspace().frontmostApplication()
+    if app is None:
+        return None
+    pid = int(app.processIdentifier())
+    Quartz, windows = _mac_windows()
+    for w in windows:
+        if w.get(Quartz.kCGWindowLayer, 1) == 0 and int(w.get(Quartz.kCGWindowOwnerPID, 0)) == pid:
+            name = w.get(Quartz.kCGWindowOwnerName)
+            if name:
+                return str(name), pid
+    name = app.localizedName()
+    return (str(name), pid) if name else None
+
+
 def _mac_foreground() -> Optional[str]:
     info = _mac_foreground_info()
     return info[0] if info else None
@@ -211,12 +233,22 @@ def get_foreground_app() -> Optional[str]:
         return None
 
 
-def get_foreground_info() -> Optional[Tuple[str, int]]:
-    """前面のアプリの (名前, プロセス ID)。設定画面が自分のウィンドウを見分けるのに使う。"""
+def get_foreground_info(event_loop: bool = False) -> Optional[Tuple[str, int]]:
+    """前面のアプリの (名前, プロセス ID)。設定画面が自分のウィンドウを見分けるのに使う。
+
+    event_loop: GUI のイベントループの中から呼ぶとき True（Mac では OS の「使用中のアプリ」を直接使える）。
+    """
     try:
         if IS_WINDOWS:
             return _windows_foreground_info()
         if IS_MAC:
+            if event_loop:
+                try:
+                    info = _mac_workspace_info()
+                    if info:
+                        return info
+                except Exception as e:
+                    log.debug("NSWorkspace から取得できませんでした: %s", e)
             return _mac_foreground_info()
         return _linux_foreground_info()
     except Exception as e:
@@ -231,7 +263,7 @@ class ActiveAppTracker:
     """
 
     def __init__(self, provider: Optional[Callable[[], Optional[Tuple[str, int]]]] = None, own_pid: Optional[int] = None):
-        self.provider = provider or (lambda: get_foreground_info())
+        self.provider = provider or (lambda: get_foreground_info(event_loop=True))
         self.own_pid = os.getpid() if own_pid is None else own_pid
         self.own_names: set = set()
         self.history: List[str] = []  # 新しい順
