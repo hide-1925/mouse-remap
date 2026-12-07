@@ -59,6 +59,21 @@ jobs:
           assert lib.hid_darwin_get_open_exclusive() == 0
           print("non-exclusive ok")
           PY
+      - name: Foreground app detection (per-app settings)
+        if: runner.os != 'Linux'
+        run: |
+          python - <<'PY'
+          import sys
+          from mouse_remap import foreground as fg
+          # 例外を握りつぶさない内部関数を直接呼んで、API の呼び出し自体が通るか確認する
+          if sys.platform == "darwin":
+              print("foreground:", fg._mac_foreground())
+              print("running:", fg._mac_running_apps())
+          else:
+              print("foreground:", fg._windows_foreground())
+              print("running:", fg._windows_running_apps())
+          print("public:", fg.get_foreground_app(), fg.list_running_apps())
+          PY
       - name: Start / stop / autostart
         if: runner.os != 'Linux'
         run: |
