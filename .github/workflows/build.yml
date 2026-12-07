@@ -29,6 +29,12 @@ jobs:
         run: |
           python -m mouse_remap --config ci.toml config
           python -m mouse_remap --config ci.toml check
+          python -m mouse_remap --config ci.toml export exported.toml
+          python -m mouse_remap --config ci-copy.toml import exported.toml
+          cmp ci.toml ci-copy.toml
+          printf '[buttons]\nback = "macro:nope"\n' > broken.toml
+          if python -m mouse_remap --config ci-copy.toml import broken.toml; then echo "broken file was accepted"; exit 1; fi
+          cmp ci.toml ci-copy.toml
           python -c "import hid; print('hid ok', len(hid.enumerate(0x046D, 0)))"
           python -m mouse_remap list || true
       - name: Key names resolve on this OS
@@ -43,6 +49,9 @@ jobs:
           print("keys missing on this OS:", missing)
           out.key_down("shift"); out.key_up("shift")  # 実際に送れるか
           print("key send ok")
+          from mouse_remap.actions import parse_macro_steps
+          parse_macro_steps("ci", ["shift", "wait:50", "ctrl+shift", "text:a"]).run(out)
+          print("macro ok")
           import sys
           if sys.platform == "darwin":
               out.mouse_down("back"); out.mouse_up("back")
@@ -74,6 +83,71 @@ jobs:
               print("foreground:", fg._windows_foreground())
               print("running:", fg._windows_running_apps())
           print("public:", fg.get_foreground_app(), fg.list_running_apps())
+          PY
+      - name: Settings window picks up the app the user switches to (informational)
+        if: runner.os != 'Linux'
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import subprocess, sys, tkinter as tk
+          from mouse_remap.foreground import ActiveAppTracker
+          tracker = ActiveAppTracker()
+          seen = []
+          root = tk.Tk()
+          root.title("mouse-remap test")
+          def poll():
+              name = tracker.poll()
+              if name:
+                  seen.append(name)
+              root.after(200, poll)
+          def to_front():
+              root.lift(); root.focus_force()
+              if sys.platform == "darwin":  # ターミナルから起動した Python のウィンドウを前面に出す
+                  from mouse_remap.gui import _activate_mac_app
+                  _activate_mac_app()
+          def launch():
+              if sys.platform == "darwin":
+                  subprocess.Popen(["open", "-a", "TextEdit"])
+              else:
+                  subprocess.Popen(["notepad.exe"])
+          root.after(200, poll)
+          root.after(300, to_front)
+          root.after(2000, launch)
+          root.after(7000, root.destroy)
+          root.mainloop()
+          print("own names:", tracker.own_names, "seen:", seen, "history:", tracker.history)
+          assert tracker.own_names, "settings window was never recognised as our own"
+          assert any(n.lower() in ("notepad.exe", "textedit") for n in seen), seen
+          PY
+      - name: Key recorder sees real key presses (informational)
+        if: runner.os != 'Linux'
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import tkinter as tk
+          from pynput.keyboard import Controller, Key
+          from mouse_remap.keyrecord import KeyCapture, bind_capture
+          got = []
+          root = tk.Tk()
+          root.attributes("-topmost", True)
+          box = tk.Label(root, text="capture", takefocus=1, width=30, height=3)
+          box.pack()
+          bind_capture(box, KeyCapture(lambda spec, t: got.append(spec)))
+          kb = Controller()  # Mac ではキー送出をメインスレッドで行う必要がある
+          def start():
+              root.lift(); root.focus_force(); box.focus_force()
+          def send_combo():
+              kb.press(Key.ctrl); kb.press(Key.shift); kb.press("t")
+              kb.release("t"); kb.release(Key.shift); kb.release(Key.ctrl)
+          def send_f5():
+              kb.press(Key.f5); kb.release(Key.f5)
+          root.after(500, start)
+          root.after(1500, send_combo)
+          root.after(2000, send_f5)
+          root.after(4000, root.destroy)
+          root.mainloop()
+          print("recorded:", got)
+          assert got == ["ctrl+shift+t", "f5"], got
           PY
       - name: Start / stop / autostart
         if: runner.os != 'Linux'
@@ -107,6 +181,8 @@ jobs:
         run: |
           ./dist/mouse-remap.exe --version
           ./dist/mouse-remap.exe --config ci.toml check
+          ./dist/mouse-remap.exe --config ci.toml export exported.toml
+          ./dist/mouse-remap.exe --config ci-copy.toml import exported.toml
           ./dist/mouse-remap.exe list || true
       - uses: actions/upload-artifact@v4
         with:

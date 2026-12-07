@@ -11,7 +11,7 @@ import logging
 import os
 import sys
 import threading
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
@@ -60,7 +60,8 @@ def _win32():
     return _win
 
 
-def _win_process_name(hwnd) -> Optional[str]:
+def _win_process(hwnd) -> Optional[Tuple[str, int]]:
+    """ウィンドウのプロセスの (実行ファイル名, プロセス ID)。"""
     ctypes, wintypes, user32, kernel32, _ = _win32()
     pid = wintypes.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -74,32 +75,42 @@ def _win_process_name(hwnd) -> Optional[str]:
         size = wintypes.DWORD(len(buf))
         if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
             return None
-        return os.path.basename(buf.value)
+        return os.path.basename(buf.value), int(pid.value)
     finally:
         kernel32.CloseHandle(handle)
 
 
-def _windows_foreground() -> Optional[str]:
+def _win_process_name(hwnd) -> Optional[str]:
+    info = _win_process(hwnd)
+    return info[0] if info else None
+
+
+def _windows_foreground_info() -> Optional[Tuple[str, int]]:
     ctypes, wintypes, user32, kernel32, enum_proc = _win32()
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
         return None
-    name = _win_process_name(hwnd)
-    if name and name.lower() == "applicationframehost.exe":
+    info = _win_process(hwnd)
+    if info and info[0].lower() == "applicationframehost.exe":
         # ストアアプリ（電卓など）は枠のプロセスの中に本体のウィンドウがある
-        found: List[str] = []
+        found: List[Tuple[str, int]] = []
 
         def callback(child, _):
-            child_name = _win_process_name(child)
-            if child_name and child_name.lower() != "applicationframehost.exe":
-                found.append(child_name)
+            child_info = _win_process(child)
+            if child_info and child_info[0].lower() != "applicationframehost.exe":
+                found.append(child_info)
                 return False
             return True
 
         user32.EnumChildWindows(hwnd, enum_proc(callback), 0)
         if found:
             return found[0]
-    return name
+    return info
+
+
+def _windows_foreground() -> Optional[str]:
+    info = _windows_foreground_info()
+    return info[0] if info else None
 
 
 def _windows_running_apps() -> List[str]:
@@ -129,14 +140,41 @@ def _mac_windows():
     return Quartz, Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
 
 
-def _mac_foreground() -> Optional[str]:
+def _mac_foreground_info() -> Optional[Tuple[str, int]]:
     Quartz, windows = _mac_windows()
     for w in windows:  # 手前のウィンドウから順に並んでいる
         if w.get(Quartz.kCGWindowLayer, 1) == 0:
             name = w.get(Quartz.kCGWindowOwnerName)
             if name:
-                return str(name)
+                return str(name), int(w.get(Quartz.kCGWindowOwnerPID, 0))
     return None
+
+
+def _mac_workspace_info() -> Optional[Tuple[str, int]]:
+    """OS が「いま使っているアプリ」としているもの（NSWorkspace）。
+
+    Cocoa のイベントループが動いているプロセス（設定画面）でだけ正確なので、設定画面から使う。
+    名前は常駐側と同じになるよう、ウィンドウの一覧の名前を優先する。
+    """
+    from AppKit import NSWorkspace  # pynput が依存している pyobjc に含まれる
+
+    app = NSWorkspace.sharedWorkspace().frontmostApplication()
+    if app is None:
+        return None
+    pid = int(app.processIdentifier())
+    Quartz, windows = _mac_windows()
+    for w in windows:
+        if w.get(Quartz.kCGWindowLayer, 1) == 0 and int(w.get(Quartz.kCGWindowOwnerPID, 0)) == pid:
+            name = w.get(Quartz.kCGWindowOwnerName)
+            if name:
+                return str(name), pid
+    name = app.localizedName()
+    return (str(name), pid) if name else None
+
+
+def _mac_foreground() -> Optional[str]:
+    info = _mac_foreground_info()
+    return info[0] if info else None
 
 
 def _mac_running_apps() -> List[str]:
@@ -152,7 +190,7 @@ _x11 = None
 _x11_lock = threading.Lock()
 
 
-def _linux_foreground() -> Optional[str]:
+def _linux_foreground_info() -> Optional[Tuple[str, int]]:
     global _x11
     with _x11_lock:
         if _x11 is None:
@@ -168,8 +206,15 @@ def _linux_foreground() -> Optional[str]:
         pid_prop = win.get_full_property(pid_atom, X.AnyPropertyType)
         if not pid_prop or not pid_prop.value:
             return None
-        with open(f"/proc/{pid_prop.value[0]}/comm", encoding="utf-8") as f:
-            return f.read().strip() or None
+        pid = int(pid_prop.value[0])
+        with open(f"/proc/{pid}/comm", encoding="utf-8") as f:
+            name = f.read().strip()
+        return (name, pid) if name else None
+
+
+def _linux_foreground() -> Optional[str]:
+    info = _linux_foreground_info()
+    return info[0] if info else None
 
 
 # --- 共通 -----------------------------------------------------------------------
@@ -186,6 +231,61 @@ def get_foreground_app() -> Optional[str]:
     except Exception as e:  # 取れなくても割り当て自体は共通の設定で動く
         log.debug("前面のアプリを取得できませんでした: %s", e)
         return None
+
+
+def get_foreground_info(event_loop: bool = False) -> Optional[Tuple[str, int]]:
+    """前面のアプリの (名前, プロセス ID)。設定画面が自分のウィンドウを見分けるのに使う。
+
+    event_loop: GUI のイベントループの中から呼ぶとき True（Mac では OS の「使用中のアプリ」を直接使える）。
+    """
+    try:
+        if IS_WINDOWS:
+            return _windows_foreground_info()
+        if IS_MAC:
+            if event_loop:
+                try:
+                    info = _mac_workspace_info()
+                    if info:
+                        return info
+                except Exception as e:
+                    log.debug("NSWorkspace から取得できませんでした: %s", e)
+            return _mac_foreground_info()
+        return _linux_foreground_info()
+    except Exception as e:
+        log.debug("前面のアプリを取得できませんでした: %s", e)
+        return None
+
+
+class ActiveAppTracker:
+    """設定画面を開いている間、前面になったアプリを覚えておく（「アプリを追加」の候補用）。
+
+    自分（設定画面）のウィンドウはプロセス ID で見分け、その名前（pythonw.exe や Python など）は候補から外す。
+    """
+
+    def __init__(self, provider: Optional[Callable[[], Optional[Tuple[str, int]]]] = None, own_pid: Optional[int] = None):
+        self.provider = provider or (lambda: get_foreground_info(event_loop=True))
+        self.own_pid = os.getpid() if own_pid is None else own_pid
+        self.own_names: set = set()
+        self.history: List[str] = []  # 新しい順
+        self._last: Optional[str] = None
+
+    def poll(self) -> Optional[str]:
+        """前面のアプリを確かめる。ほかのアプリに切り替わった直後なら、その名前を返す。"""
+        info = self.provider()
+        if not info:
+            return None
+        name, pid = info
+        if pid == self.own_pid:
+            self.own_names.add(name.lower())
+            self._last = None
+            return None
+        if name in self.history:
+            self.history.remove(name)
+        self.history.insert(0, name)
+        if name == self._last:
+            return None
+        self._last = name
+        return name
 
 
 def list_running_apps() -> List[str]:

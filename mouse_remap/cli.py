@@ -14,7 +14,15 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import __version__
-from .config import ConfigError, config_dir, default_config_path, load_config, write_default_config
+from .config import (
+    ConfigError,
+    config_dir,
+    default_config_path,
+    export_config,
+    import_config,
+    load_config,
+    write_default_config,
+)
 from . import service
 
 log = logging.getLogger("mouse_remap")
@@ -220,6 +228,41 @@ def cmd_config(args) -> int:
     return 0
 
 
+def cmd_export(args) -> int:
+    dest: Path = args.dest or Path.cwd()
+    try:
+        written = export_config(args.config, dest)
+    except ConfigError as e:
+        print(f"エラー: いまの設定ファイルに誤りがあるため書き出せません: {e}")
+        return 2
+    except OSError as e:
+        print(f"エラー: 書き出せませんでした: {e}")
+        return 1
+    print(f"設定を書き出しました: {written}")
+    return 0
+
+
+def cmd_import(args) -> int:
+    src: Path = args.src
+    if not src.is_file():
+        print(f"エラー: ファイルが見つかりません: {src}")
+        return 1
+    try:
+        backup = import_config(src, args.config)
+    except ConfigError as e:
+        print(f"エラー: 読み込めません（いまの設定は変更していません）: {e}")
+        return 2
+    except OSError as e:
+        print(f"エラー: 読み込めませんでした: {e}")
+        return 1
+    print(f"設定を読み込みました: {args.config}")
+    if backup is not None:
+        print(f"前の設定は {backup} に残してあります。")
+    if service.is_running():
+        print("常駐中の mouse-remap が数秒以内に新しい設定を使います。")
+    return 0
+
+
 def open_in_editor(path: Path) -> None:
     if sys.platform.startswith("win"):
         os.startfile(str(path))  # type: ignore[attr-defined]
@@ -315,6 +358,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = sub.add_parser("config", help="設定ファイルの場所を表示する（なければ作る）")
     p.add_argument("--open", action="store_true", help="エディターで開く")
     sub.add_parser("check", help="設定ファイルの書き方を確認する")
+    p = sub.add_parser("export", help="設定ファイルを書き出す（バックアップや別の PC への移行用）")
+    p.add_argument("dest", type=Path, nargs="?", help="書き出し先のファイルかフォルダー（省略すると今のフォルダー）")
+    p = sub.add_parser("import", help="書き出した設定ファイルを読み込む（いまの設定は .bak に残る）")
+    p.add_argument("src", type=Path, help="読み込むファイル")
     args = parser.parse_args(argv)
     command = args.command or "run"
 
@@ -329,6 +376,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "autostart": cmd_autostart,
         "config": cmd_config,
         "check": cmd_check,
+        "export": cmd_export,
+        "import": cmd_import,
     }
     try:
         return handlers[command](args)

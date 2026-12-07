@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import os
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -89,16 +90,33 @@ class Profile:
     gesture_threshold: int = 50
 
 
-def _parse_action(value: Any, where: str, mac: bool):
+def _parse_action(value: Any, where: str, mac: bool, macros: Optional[Dict[str, Any]] = None):
+    if isinstance(value, list):
+        raise ConfigError(f'{where}: 複数の動作は [macros] にマクロとして書き、"macro:名前" で指定してください')
     if isinstance(value, bool) or not isinstance(value, (str, type(None))):
         raise ConfigError(f"{where}: 動作は文字列で書いてください（例: \"ctrl+c\"）")
     try:
-        return actions.parse_action(value, mac)
+        return actions.parse_action(value, mac, macros=macros)
     except ValueError as e:
         raise ConfigError(f"{where}: {e}") from None
 
 
-def _parse_button(name: str, value: Any, mac: bool) -> ButtonBinding:
+def parse_macros(table: Any, mac: bool) -> Dict[str, actions.Macro]:
+    """[macros] の各マクロ（名前 = ["手順", ...]）を読み込む。"""
+    if not isinstance(table, dict):
+        raise ConfigError('macros: [macros] の下に 名前 = ["ctrl+c", "wait:100", ...] の形で書いてください')
+    result: Dict[str, actions.Macro] = {}
+    for name, steps in table.items():
+        if not isinstance(steps, list):
+            raise ConfigError(f'macros.{name}: ["ctrl+c", "wait:100", "ctrl+v"] のように手順の一覧で書いてください')
+        try:
+            result[name] = actions.parse_macro_steps(name, steps, mac)
+        except ValueError as e:
+            raise ConfigError(f"macros.{name}: {e}") from None
+    return result
+
+
+def _parse_button(name: str, value: Any, mac: bool, macros: Optional[Dict[str, Any]] = None) -> ButtonBinding:
     cid = cid_from_name(name)
     if cid is None:
         raise ConfigError(f"buttons.{name}: 不明なボタン名です（`list` コマンドで確認できます）")
@@ -107,7 +125,7 @@ def _parse_button(name: str, value: Any, mac: bool) -> ButtonBinding:
         for key, spec in value.items():
             if key not in BUTTON_KEYS:
                 raise ConfigError(f"buttons.{name}.{key}: 使えるのは {', '.join(BUTTON_KEYS)} です")
-            action = _parse_action(spec, f"buttons.{name}.{key}", mac)
+            action = _parse_action(spec, f"buttons.{name}.{key}", mac, macros)
             if key == "click":
                 binding.click = action
             elif action is not NATIVE:
@@ -116,7 +134,7 @@ def _parse_button(name: str, value: Any, mac: bool) -> ButtonBinding:
         if binding.gestures and binding.click is NATIVE:
             binding.click = actions.NoAction()
     else:
-        binding.click = _parse_action(value, f"buttons.{name}", mac)
+        binding.click = _parse_action(value, f"buttons.{name}", mac, macros)
     return binding
 
 
@@ -145,9 +163,10 @@ def build_profile(data: Dict[str, Any], mac: Optional[bool] = None) -> Profile:
 
     general = data.get("general", {})
     profile.gesture_threshold = _int(general, "gesture_threshold", 50, "general", 5, 2000)
+    macros = parse_macros(data.get("macros", {}), mac)
 
     for name, value in data.get("buttons", {}).items():
-        binding = _parse_button(name, value, mac)
+        binding = _parse_button(name, value, mac, macros)
         profile.buttons[binding.cid] = binding
 
     tw = data.get("thumbwheel", {})
@@ -157,8 +176,8 @@ def build_profile(data: Dict[str, Any], mac: Optional[bool] = None) -> Profile:
     profile.thumbwheel = ThumbwheelConfig(
         divert=mode == "actions",
         invert=_bool_or_none(tw, "invert", "thumbwheel"),
-        up=_optional_action(tw.get("up"), "thumbwheel.up", mac),
-        down=_optional_action(tw.get("down"), "thumbwheel.down", mac),
+        up=_optional_action(tw.get("up"), "thumbwheel.up", mac, macros),
+        down=_optional_action(tw.get("down"), "thumbwheel.down", mac, macros),
         step=_int(tw, "step", 0, "thumbwheel", 0, 10000),
     )
 
@@ -181,8 +200,8 @@ def build_profile(data: Dict[str, Any], mac: Optional[bool] = None) -> Profile:
     return profile
 
 
-def _optional_action(value: Any, where: str, mac: bool) -> Optional[Action]:
-    action = _parse_action(value, where, mac)
+def _optional_action(value: Any, where: str, mac: bool, macros: Optional[Dict[str, Any]] = None) -> Optional[Action]:
+    action = _parse_action(value, where, mac, macros)
     return None if action is NATIVE else action
 
 
@@ -350,6 +369,68 @@ def write_default_config(path: Path, mac: Optional[bool] = None) -> None:
     path.write_text(default_config_text(actions.IS_MAC if mac is None else mac), encoding="utf-8")
 
 
+# --- 書き出しと読み込み（バックアップや別の PC への移行用） ---------------------------
+
+EXPORT_HEADER = """\
+# mouse-remap の設定（{when} に書き出し）
+# 読み込むには、設定画面の「設定を読み込む…」か、次のコマンドを使います:
+#   python -m mouse_remap import このファイル
+"""
+
+
+def export_header() -> str:
+    return EXPORT_HEADER.format(when=time.strftime("%Y-%m-%d %H:%M"))
+
+
+def default_export_name() -> str:
+    return f"mouse-remap-config-{time.strftime('%Y%m%d')}.toml"
+
+
+def read_config_file(path: Path) -> str:
+    # メモ帳で保存したファイルの BOM も受け付ける
+    return path.read_text(encoding="utf-8-sig")
+
+
+def export_config(path: Path, dest: Path) -> Path:
+    """いまの設定ファイルを、コメントも含めてそのまま書き出す。
+
+    設定に誤りがあれば ConfigError（書き出さない）。dest がフォルダーなら、その中に日付入りの名前で書く。
+    """
+    text = read_config_file(path) if path.exists() else default_config_text(actions.IS_MAC)
+    parse_config_text(text)
+    if dest.is_dir():
+        dest = dest / default_export_name()
+    dest.write_text(text, encoding="utf-8")
+    return dest
+
+
+def install_config(text: str, path: Path) -> Optional[Path]:
+    """text を確認してから設定ファイルにする。前の設定は .bak に残し、その場所を返す。
+
+    書式や内容に誤りがあれば ConfigError で、設定ファイルは変更しない。
+    """
+    parse_config_text(text)
+    backup: Optional[Path] = None
+    if path.exists():
+        backup = path.with_suffix(".bak")
+        try:
+            backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            backup = None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return backup
+
+
+def import_config(src: Path, path: Path) -> Optional[Path]:
+    """書き出した設定ファイルを読み込んで、いまの設定と置き換える（前の設定は .bak に残す）。"""
+    try:
+        text = read_config_file(src)
+    except UnicodeDecodeError:
+        raise ConfigError(f"{src.name}: 文字コードが UTF-8 ではありません（mouse-remap の設定ファイルではないかもしれません）") from None
+    return install_config(text, path)
+
+
 def default_config_text(mac: bool) -> str:
     gesture_down = "app_expose" if mac else "show_desktop"
     return f"""\
@@ -366,6 +447,7 @@ def default_config_text(mac: bool) -> str:
 #   "zoom:in"       拡大（zoom:out で縮小）
 #   "run:notepad"   コマンドを実行
 #   "text:お疲れさまです"  文字列を入力
+#   "macro:名前"    下の [macros] に書いたマクロ（複数の動作を順番に実行）
 
 [general]
 # ジェスチャーと判定するまでの移動量（小さいほど敏感）
@@ -408,6 +490,13 @@ sensitivity = 10      # smartshift のとき、高速回転に切り替わる速
 [pointer]
 dpi = 0               # ポインターの速さ（DPI）。0 = 変更しない（例: 1000, 1600, 2000）
 
+# マクロ: 複数の動作を順番に実行します。ボタンには "macro:名前" で割り当てます。
+# 手順には上の「動作の書き方」のどれでも使えるほか、"wait:200" で 200 ミリ秒待てます。
+# 設定画面の「マクロ」タブで、キー操作を記録して作ることもできます。
+# [macros]
+# "コピーして隣へ貼り付け" = ["ctrl+c", "wait:100", "alt+tab", "wait:300", "ctrl+v"]
+# "署名" = ["text:お疲れさまです。", "enter", "text:よろしくお願いいたします。"]
+
 # アプリごとの設定（Logi Options+ の「アプリ固有の設定」と同じ）
 # そのアプリで書かなかったボタン・方向には、上の共通の設定が使われます。
 # 名前は Windows では実行ファイル名（例: "EXCEL.EXE"、"chrome.exe"）、Mac ではアプリ名（例: "Microsoft Excel"）。
@@ -446,6 +535,11 @@ def _toml_value(value: Any) -> str:
     if isinstance(value, str):
         escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
         return f'"{escaped}"'
+    if isinstance(value, list):
+        items = [_toml_value(v) for v in value]
+        if len(items) <= 3 and sum(len(i) for i in items) < 60:
+            return "[" + ", ".join(items) + "]"
+        return "[\n" + "".join(f"    {i},\n" for i in items) + "]"
     raise TypeError(f"TOML に書けない値です: {value!r}")
 
 

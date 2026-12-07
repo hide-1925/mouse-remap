@@ -10,6 +10,8 @@
   zoom:in           … Ctrl（Mac は Cmd）+ ホイールでズーム
   run:notepad.exe   … コマンドを実行
   text:こんにちは   … 文字列を入力
+  macro:名前        … [macros] に書いたマクロ（複数の動作を順番に実行）
+  wait:200          … 200 ミリ秒待つ（マクロの中だけ）
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import logging
 import subprocess
 import sys
+import time
 from typing import Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
@@ -54,6 +57,17 @@ class Output:
         if IS_WINDOWS:
             kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
         subprocess.Popen(command, shell=True, **kwargs)  # noqa: S602 - 利用者自身の設定
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+    def play_macro(self, macro: "Macro") -> None:
+        """マクロを実行する。ここではその場で最後まで実行する。
+
+        常駐中は Engine がこれを差し替え、メインループで 1 手順ずつ実行する
+        （待ち時間の間もボタンの処理を止めないため。また Mac ではキー送出をメインスレッドで行う必要がある）。
+        """
+        macro.run(self)
 
 
 # --- キー名 -------------------------------------------------------------------
@@ -243,6 +257,44 @@ class TypeText(Action):
         out.type_text(self.value)
 
 
+class Wait(Action):
+    """マクロの中で待つ。"""
+
+    def __init__(self, ms: int):
+        self.ms = ms
+        self.text = f"wait:{ms}"
+
+    def press(self, out: Output) -> None:
+        out.sleep(self.ms / 1000)
+
+
+MACRO_STEP_GAP = 0.02  # マクロの動作と動作の間の最小の間隔（速すぎると取りこぼすアプリがあるため）
+MAX_WAIT_MS = 60000
+MACRO_MAX_STEPS = 500
+
+
+class Macro(Action):
+    """複数の動作を順番に実行する。押すたびに最後まで 1 回実行する（押しっぱなしにはならない）。"""
+
+    def __init__(self, name: str, steps: List[Action]):
+        self.name = name
+        self.steps = steps
+        self.text = f"macro:{name}"
+
+    def press(self, out: Output) -> None:
+        out.play_macro(self)
+
+    def run(self, out: Output) -> None:
+        for i, step in enumerate(self.steps):
+            try:
+                step.trigger(out)
+            except Exception as e:
+                log.warning("マクロ「%s」の %d 番目（%s）で止まりました: %s", self.name, i + 1, step.text, e)
+                return
+            if not isinstance(step, Wait) and i + 1 < len(self.steps):
+                out.sleep(MACRO_STEP_GAP)
+
+
 # --- プリセット ---------------------------------------------------------------
 
 # 名前: (表示名, Windows での動作, Mac での動作)
@@ -309,21 +361,47 @@ class _Native:
 NATIVE = _Native()
 
 
-def parse_action(spec: Optional[str], mac: Optional[bool] = None, _presets: bool = True):
-    """文字列を Action（または NATIVE）に変換する。書式が誤っていれば ValueError。"""
+def parse_action(
+    spec: Optional[str],
+    mac: Optional[bool] = None,
+    _presets: bool = True,
+    macros: Optional[Dict[str, "Macro"]] = None,
+    in_macro: bool = False,
+):
+    """文字列を Action（または NATIVE）に変換する。書式が誤っていれば ValueError。
+
+    macros: 使えるマクロ（名前 → Macro）。in_macro: マクロの手順として解釈する（wait: が使える）。
+    """
     if mac is None:
         mac = IS_MAC
     if spec is None:
         return NATIVE
     s = str(spec).strip()
     low = s.lower()
+    if low.startswith("macro:"):
+        name = s.split(":", 1)[1].strip()
+        if in_macro:
+            raise ValueError("マクロの中で別のマクロは使えません")
+        if not macros or name not in macros:
+            raise ValueError(f"マクロ「{name}」が [macros] にありません")
+        return macros[name]
+    if low.startswith("wait:"):
+        if not in_macro:
+            raise ValueError("wait: はマクロの中だけで使えます")
+        try:
+            ms = int(low.split(":", 1)[1].strip())
+        except ValueError:
+            raise ValueError("wait: の後はミリ秒の数字です（例: wait:200）") from None
+        if not 0 <= ms <= MAX_WAIT_MS:
+            raise ValueError(f"wait: は 0〜{MAX_WAIT_MS} ミリ秒です")
+        return Wait(ms)
     if low in ("", "native", "default"):
         return NATIVE
     if low in ("none", "disable", "disabled", "nothing"):
         return NoAction()
     if _presets and low in PRESETS:
         label, win, macspec = PRESETS[low]
-        action = parse_action(macspec if mac else win, mac, _presets=False)
+        action = parse_action(macspec if mac else win, mac, _presets=False, in_macro=in_macro)
         if isinstance(action, Action):
             action.text = low
         return action
@@ -356,6 +434,26 @@ def parse_action(spec: Optional[str], mac: Optional[bool] = None, _presets: bool
     # キーの組み合わせ。'+' キー自体は "plus" と書く
     keys = [normalize_key(p) for p in s.split("+")]
     return KeyCombo(keys, text=low)
+
+
+def parse_macro_steps(name: str, steps: List[str], mac: Optional[bool] = None) -> Macro:
+    """[macros] の 1 つを Macro に。手順に誤りがあれば ValueError（何番目かを含む）。"""
+    if not steps:
+        raise ValueError("手順が空です")
+    if len(steps) > MACRO_MAX_STEPS:
+        raise ValueError(f"手順は {MACRO_MAX_STEPS} 個までです")
+    parsed: List[Action] = []
+    for i, spec in enumerate(steps):
+        try:
+            if not isinstance(spec, str):
+                raise ValueError("手順は文字列で書いてください")
+            action = parse_action(spec, mac, in_macro=True)
+            if action is NATIVE:
+                raise ValueError("マクロの中では native は使えません")
+        except ValueError as e:
+            raise ValueError(f"{i + 1} 番目（{spec!r}）: {e}") from None
+        parsed.append(action)
+    return Macro(name, parsed)
 
 
 def preset_choices(mac: Optional[bool] = None) -> List[Tuple[str, str]]:

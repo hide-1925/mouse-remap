@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import queue
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import hidpp
-from .actions import NATIVE, Action, MouseButton, Output
+from .actions import MACRO_STEP_GAP, NATIVE, Action, Macro, MouseButton, Output, Wait
 from .config import ButtonBinding, Config, ConfigError, Profile, load_config
 from .controls import cid_key, cid_label
 from .hidpp import Bus, ControlInfo, Device, Feature, HidppError
@@ -30,6 +31,41 @@ CONFIG_POLL_INTERVAL = 2.0
 NATIVE_MOUSE_BUTTONS = {0x0050: "left", 0x0051: "right", 0x0052: "middle", 0x0053: "back", 0x0056: "forward"}
 SHIFT_BUTTON = 0x00C4
 RECENT_APPS = 20
+MAX_QUEUED_MACROS = 20
+
+
+class _EngineOutput(Output):
+    """動作の実行用の出力。マクロだけは Engine のメインループで 1 手順ずつ実行する。"""
+
+    def __init__(self, engine: "Engine"):
+        self.engine = engine
+
+    def key_down(self, key: str) -> None:
+        self.engine.output.key_down(key)
+
+    def key_up(self, key: str) -> None:
+        self.engine.output.key_up(key)
+
+    def mouse_down(self, button: str) -> None:
+        self.engine.output.mouse_down(button)
+
+    def mouse_up(self, button: str) -> None:
+        self.engine.output.mouse_up(button)
+
+    def scroll(self, dx: int, dy: int) -> None:
+        self.engine.output.scroll(dx, dy)
+
+    def type_text(self, text: str) -> None:
+        self.engine.output.type_text(text)
+
+    def run(self, command: str) -> None:
+        self.engine.output.run(command)
+
+    def sleep(self, seconds: float) -> None:
+        self.engine.output.sleep(seconds)
+
+    def play_macro(self, macro: Macro) -> None:
+        self.engine.queue_macro(macro)
 
 
 @dataclass
@@ -96,6 +132,9 @@ class Engine:
     ):
         self.config = config
         self.output = output
+        self._action_output = _EngineOutput(self)
+        self._macros: "collections.deque[list]" = collections.deque()  # [マクロ, 次の手順の番号]
+        self._macro_next = 0.0
         self.config_path = config_path
         self.status_path = status_path
         self._discover = discover
@@ -619,9 +658,45 @@ class Engine:
 
     def _do(self, fn: Callable[[Output], None]) -> None:
         try:
-            fn(self.output)
+            fn(self._action_output)
         except Exception as e:
             log.warning("動作の実行に失敗しました: %s", e)
+
+    # --- マクロ -----------------------------------------------------------------
+
+    def queue_macro(self, macro: Macro) -> None:
+        """マクロを実行待ちに加える。押した順に 1 つずつ、メインループで実行する。"""
+        if len(self._macros) >= MAX_QUEUED_MACROS:
+            log.warning("マクロの実行待ちが多すぎるため、「%s」は実行しません", macro.name)
+            return
+        self._macros.append([macro, 0])
+        self._run_macros()
+
+    def _run_macros(self) -> None:
+        now = self.clock()
+        while self._macros and now >= self._macro_next:
+            entry = self._macros[0]
+            macro, i = entry
+            if i >= len(macro.steps):
+                self._macros.popleft()
+                continue
+            entry[1] = i + 1
+            step = macro.steps[i]
+            if isinstance(step, Wait):
+                self._macro_next = now + step.ms / 1000
+                continue
+            try:
+                step.trigger(self.output)
+            except Exception as e:
+                log.warning("マクロ「%s」の %d 番目（%s）で止まりました: %s", macro.name, i + 1, step.text, e)
+                self._macros.popleft()
+                continue
+            self._macro_next = now + MACRO_STEP_GAP
+
+    def _macro_wait(self, timeout: float) -> float:
+        if not self._macros:
+            return timeout
+        return max(0.0, min(timeout, self._macro_next - self.clock()))
 
     # --- 定期処理 ---------------------------------------------------------------
 
@@ -749,8 +824,9 @@ class Engine:
 
     def step(self, timeout: float = 0.2) -> None:
         """イベントを 1 回分処理する（テストからも呼ぶ）。"""
+        timeout = self._macro_wait(timeout)
         try:
-            ev = self.events.get(timeout=timeout)
+            ev = self.events.get(timeout=timeout) if timeout > 0 else self.events.get_nowait()
         except queue.Empty:
             ev = None
         while ev is not None:
@@ -770,6 +846,7 @@ class Engine:
             except queue.Empty:
                 ev = None
         self._run_scheduled()
+        self._run_macros()
 
     def run(self) -> None:
         log.info("mouse-remap を開始しました（Ctrl+C で終了）")

@@ -15,13 +15,19 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import actions, service
+from .gui_macro import build_macro_tab, rename_macro_refs
+from .keyrecord import ask_keystroke, recording, split_spec
 from .config import (
     GESTURE_DIRECTIONS,
     ConfigError,
     app_name_matches,
     config_dir,
+    default_export_name,
     dump_toml,
+    export_header,
+    install_config,
     parse_config_text,
+    read_config_file,
     write_default_config,
 )
 from .controls import cid_from_name, cid_key, cid_label
@@ -37,7 +43,17 @@ DIRECTION_LABELS = {"click": "クリック", "up": "上へ", "down": "下へ", "
 COMMON_LABEL = "すべてのアプリ（共通）"
 INHERIT_PREFIX = "↩ 共通の設定を使う"
 THUMBWHEEL_MODES = {"native": "横スクロール（標準）", "actions": "下の動作を実行"}
-OWN_PROCESS_NAMES = {"mouse-remap", "mouse-remap.exe"}
+OWN_PROCESS_NAMES = {"mouse-remap", "mouse-remap.exe", "mouse-remap-gui", "mouse-remap-gui.exe"}
+# 前面になっても「アプリ」ではないもの（Windows のタスクバーやスタートメニューなど）
+IGNORED_APPS = {
+    "searchhost.exe",
+    "searchapp.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "textinputhost.exe",
+    "lockapp.exe",
+    "applicationframehost.exe",
+}
 
 HEADER = """\
 # mouse-remap 設定ファイル（設定画面から保存）
@@ -54,7 +70,18 @@ def action_to_display(value: Optional[str], presets: Dict[str, str]) -> str:
     key = str(value).strip().lower()
     if key in presets:
         return f"{key}{SEP}{presets[key]}"
+    if key.startswith("macro:"):
+        return f"{str(value).strip()}{SEP}マクロ"
     return str(value)
+
+
+def action_choices(presets: Dict[str, str], data: Dict[str, Any]) -> List[str]:
+    """動作の一覧（プリセット + マクロ）。"""
+    result = [f"{n}{SEP}{label}" for n, label in presets.items()]
+    macros = data.get("macros", {})
+    if isinstance(macros, dict):
+        result += [action_to_display(f"macro:{name}", presets) for name in macros]
+    return result
 
 
 def inherit_display(common_value: Optional[str], presets: Dict[str, str]) -> str:
@@ -131,7 +158,7 @@ def app_targets(data: Dict[str, Any]) -> List[str]:
 
 def app_candidates(recent: Iterable[str], running: Iterable[str], exclude: Iterable[str] = ()) -> List[str]:
     """「アプリを追加」の候補。最近使ったアプリ → 開いているアプリの順。重複と自分自身は除く。"""
-    skip = {n.lower() for n in OWN_PROCESS_NAMES} | {n.lower() for n in exclude}
+    skip = {n.lower() for n in OWN_PROCESS_NAMES} | IGNORED_APPS | {n.lower() for n in exclude}
     result: List[str] = []
     seen = set()
     for name in list(recent) + list(running):
@@ -143,6 +170,11 @@ def app_candidates(recent: Iterable[str], running: Iterable[str], exclude: Itera
         seen.add(norm)
         result.append(name)
     return result
+
+
+def is_candidate_app(name: str, exclude: Iterable[str] = ()) -> bool:
+    """「アプリを追加」で自動で読み込んでよいアプリか（自分自身やタスクバーなどは除く）。"""
+    return bool(app_candidates([name], [], exclude))
 
 
 def read_status_data() -> Optional[Dict[str, Any]]:
@@ -186,21 +218,35 @@ def button_names(config_data: Dict[str, Any], devices: List[Dict[str, Any]]) -> 
 
 def cleaned_for_save(data: Dict[str, Any]) -> Dict[str, Any]:
     result = dict(data)
-    if not result.get("app"):
-        result.pop("app", None)
+    for key in ("app", "macros"):
+        if not result.get(key):
+            result.pop(key, None)
     return result
 
 
 def _own_process_names() -> List[str]:
-    return [os.path.basename(sys.executable)]
+    names = [os.path.basename(sys.executable)]
+    if actions.IS_MAC:
+        names.append("Python")  # Mac で Python から開いた設定画面のアプリ名
+    return names
+
+
+def _activate_mac_app() -> None:
+    """Mac でターミナルから開いたとき、設定画面が後ろに隠れないように前面に出す。"""
+    try:
+        from AppKit import NSApplication  # pynput が依存している pyobjc に含まれる
+
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+    except Exception:
+        pass
 
 
 # --- 画面 ---------------------------------------------------------------------------
 
 
-def run_gui(config_path: Path) -> int:
+def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
     import tkinter as tk
-    from tkinter import messagebox, ttk
+    from tkinter import filedialog, messagebox, ttk
 
     if not config_path.exists():
         write_default_config(config_path)
@@ -213,12 +259,16 @@ def run_gui(config_path: Path) -> int:
         load_error = None
 
     presets = {name: label for name, label in actions.preset_choices()}
-    choices = [f"{n}{SEP}{label}" for n, label in presets.items()]
+    choices = action_choices(presets, data)
     devices, running = read_status()
 
     root = tk.Tk()
     root.title("mouse-remap 設定")
-    root.geometry("800x780")
+    root.geometry("860x800")
+    if actions.IS_MAC:
+        # キーの記録中に Cmd+Q を押しても終了しないようにする
+        root.createcommand("::tk::mac::Quit", lambda: None if recording["active"] else root.destroy())
+        root.after(200, _activate_mac_app)
     style = ttk.Style(root)
     try:
         style.theme_use("vista" if "vista" in style.theme_names() else style.theme_use())
@@ -247,7 +297,7 @@ def run_gui(config_path: Path) -> int:
 
     top = ttk.Frame(root, padding=(10, 8))
     top.pack(fill="x")
-    ttk.Label(top, textvariable=status_var, wraplength=760).pack(anchor="w")
+    ttk.Label(top, textvariable=status_var, wraplength=820).pack(anchor="w")
     service_row = ttk.Frame(top)
     service_row.pack(fill="x", pady=(6, 0))
 
@@ -281,9 +331,35 @@ def run_gui(config_path: Path) -> int:
     ).pack(side="left", padx=12)
     refresh_status()
 
+    # --- 前面のアプリの見張り（「アプリを追加」で、使っているアプリを自動で読み込むため） ---
+    from .foreground import ActiveAppTracker
+
+    tracker = ActiveAppTracker()
+    app_listeners: List[Any] = []
+
+    def own_names() -> List[str]:
+        return _own_process_names() + sorted(tracker.own_names)
+
+    def poll_active() -> None:
+        name = tracker.poll()
+        if name and is_candidate_app(name, own_names()):
+            for listener in list(app_listeners):
+                listener(name)
+        root.after(400, poll_active)
+
+    root.after(400, poll_active)
+
+    # --- タブ（ボタンの割り当て / マクロ） ---
+    notebook = ttk.Notebook(root)
+    notebook.pack(fill="both", expand=True, padx=6)
+    buttons_tab = ttk.Frame(notebook, padding=(4, 6, 4, 0))
+    macro_tab = ttk.Frame(notebook)
+    notebook.add(buttons_tab, text="ボタンの割り当て")
+    notebook.add(macro_tab, text="マクロ")
+
     # --- 設定の対象（共通 / アプリごと） ---
-    target_box = ttk.LabelFrame(root, text="設定するアプリ", padding=(10, 6))
-    target_box.pack(fill="x", padx=10, pady=(0, 4))
+    target_box = ttk.LabelFrame(buttons_tab, text="設定するアプリ", padding=(10, 6))
+    target_box.pack(fill="x", padx=4, pady=(0, 4))
     target_row = ttk.Frame(target_box)
     target_row.pack(fill="x")
     target_cb = ttk.Combobox(target_row, state="readonly", width=40)
@@ -293,10 +369,10 @@ def run_gui(config_path: Path) -> int:
     del_btn = ttk.Button(target_row, text="このアプリの設定を削除")
     del_btn.pack(side="left")
     target_note = tk.StringVar()
-    ttk.Label(target_box, textvariable=target_note, wraplength=760, foreground="#555").pack(anchor="w", pady=(4, 0))
+    ttk.Label(target_box, textvariable=target_note, wraplength=800, foreground="#555").pack(anchor="w", pady=(4, 0))
 
     # --- スクロールできる本体 ---
-    outer = ttk.Frame(root)
+    outer = ttk.Frame(buttons_tab)
     outer.pack(fill="both", expand=True)
     canvas = tk.Canvas(outer, highlightthickness=0)
     scrollbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
@@ -306,12 +382,28 @@ def run_gui(config_path: Path) -> int:
     canvas.configure(yscrollcommand=scrollbar.set)
     canvas.pack(side="left", fill="both", expand=True)
     scrollbar.pack(side="right", fill="y")
-    canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units"))
-    canvas.bind_all("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))  # Linux
-    canvas.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
 
-    def combo(parent, width: int = 56) -> ttk.Combobox:
+    def scroll_body(units: int) -> None:
+        if notebook.select() == str(buttons_tab):  # マクロのタブではスクロールしない
+            canvas.yview_scroll(units, "units")
+
+    canvas.bind_all("<MouseWheel>", lambda e: scroll_body(int(-e.delta / 120) or (-1 if e.delta > 0 else 1)))
+    canvas.bind_all("<Button-4>", lambda e: scroll_body(-1))  # Linux
+    canvas.bind_all("<Button-5>", lambda e: scroll_body(1))
+
+    def combo(parent, width: int = 50) -> ttk.Combobox:
         return ttk.Combobox(parent, values=choices, width=width)
+
+    def record_into(cb: ttk.Combobox) -> None:
+        """「キー登録…」: キーを押して、その組み合わせを割り当てる。"""
+        current = display_to_action(cb.get())
+        initial = current if current and split_spec(current)[1] else None
+        spec = ask_keystroke(root, initial, mac=actions.IS_MAC)
+        if spec:
+            cb.set(action_to_display(spec, presets))
+
+    def record_button(parent, cb: ttk.Combobox) -> ttk.Button:
+        return ttk.Button(parent, text="キー登録…", command=lambda: record_into(cb))
 
     def fill_combo(cb: ttk.Combobox, value: Optional[str], common_value: Optional[str], app_mode: bool) -> None:
         """アプリの設定では、先頭に「共通の設定を使う（共通での動作）」を置く。"""
@@ -332,7 +424,9 @@ def run_gui(config_path: Path) -> int:
             set_enabled(child, enabled)
 
     # --- ボタン ---
-    btn_frame = ttk.LabelFrame(body, text="ボタンの割り当て（一覧から選ぶか、ctrl+shift+t のように入力）", padding=8)
+    btn_frame = ttk.LabelFrame(
+        body, text="ボタンの割り当て（一覧から選ぶか、「キー登録…」でキーを押して登録。ctrl+shift+t のように入力もできます）", padding=8
+    )
     btn_frame.pack(fill="x", pady=(0, 10))
     button_widgets: Dict[str, Dict[str, ttk.Combobox]] = {}
 
@@ -351,6 +445,7 @@ def run_gui(config_path: Path) -> int:
             ttk.Label(btn_frame, text=text).grid(row=row, column=0, sticky="e", padx=(16, 6))
             cb = combo(btn_frame)
             cb.grid(row=row, column=1, sticky="w", pady=1)
+            record_button(btn_frame, cb).grid(row=row, column=2, sticky="w", padx=(6, 0))
             widgets[key] = cb
             row += 1
         button_widgets[name] = widgets
@@ -373,9 +468,11 @@ def run_gui(config_path: Path) -> int:
     ttk.Label(tw_frame, text="上（奥）へ回す").grid(row=2, column=0, sticky="e", padx=6)
     tw_up = combo(tw_frame)
     tw_up.grid(row=2, column=1, sticky="w")
+    record_button(tw_frame, tw_up).grid(row=2, column=2, sticky="w", padx=(6, 0))
     ttk.Label(tw_frame, text="下（手前）へ回す").grid(row=3, column=0, sticky="e", padx=6)
     tw_down = combo(tw_frame)
     tw_down.grid(row=3, column=1, sticky="w")
+    record_button(tw_frame, tw_down).grid(row=3, column=2, sticky="w", padx=(6, 0))
     tw_step_label = ttk.Label(tw_frame, text="1 回あたりの回転量（0 = 自動）")
     tw_step_label.grid(row=4, column=0, sticky="e", padx=6)
     tw_step = tk.IntVar(value=0)
@@ -551,10 +648,17 @@ def run_gui(config_path: Path) -> int:
         status = read_status_data() or {}
         recent = [n for n in status.get("recent_apps", []) if isinstance(n, str)]
 
-        def candidates() -> List[str]:
-            from .foreground import list_running_apps
+        def active_apps() -> List[str]:
+            """実際に前面で使われたアプリ（新しい順）。設定画面を開いてからのもの → 常駐側の記録の順。"""
+            return app_candidates(tracker.history + recent, [], own_names())
 
-            return app_candidates(recent, list_running_apps(), _own_process_names())
+        def candidates() -> List[str]:
+            running: List[str] = []
+            if show_background.get():
+                from .foreground import list_running_apps
+
+                running = list_running_apps()
+            return app_candidates(active_apps(), running, own_names())
 
         dlg = tk.Toplevel(root)
         dlg.title("アプリを追加")
@@ -564,21 +668,47 @@ def run_gui(config_path: Path) -> int:
         ttk.Label(
             frame,
             text=(
-                "割り当てを変えたいアプリを一覧から選ぶか、名前を入力してください。\n"
-                "Windows では実行ファイル名（例: EXCEL.EXE、chrome.exe）、Mac ではアプリ名（例: Microsoft Excel）です。\n"
-                "一覧にないときは、そのアプリを開いてから「一覧を更新」を押してください。"
+                "割り当てを変えたいアプリを選んでください。\n"
+                "この画面を開いたまま、そのアプリのウィンドウをクリックすると、自動でここに読み込みます。"
             ),
             justify="left",
         ).pack(anchor="w")
-        name_cb = ttk.Combobox(frame, values=candidates(), width=48)
-        name_cb.pack(anchor="w", pady=8)
-        name_cb.focus_set()
+        name_cb = ttk.Combobox(frame, width=48)
+        name_cb.pack(anchor="w", pady=(8, 2))
+        hint_var = tk.StringVar()
+        ttk.Label(frame, textvariable=hint_var, foreground="#1a5fb4", wraplength=620, justify="left").pack(anchor="w")
+        show_background = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            frame,
+            text="バックグラウンドのアプリ（開いているだけのアプリ）も一覧に出す",
+            variable=show_background,
+            command=lambda: name_cb.configure(values=candidates()),
+        ).pack(anchor="w", pady=(6, 0))
+        ttk.Label(
+            frame,
+            text="名前は Windows では実行ファイル名（例: EXCEL.EXE）、Mac ではアプリ名（例: Microsoft Excel）です。直接入力もできます。",
+            foreground="#555",
+            wraplength=620,
+            justify="left",
+        ).pack(anchor="w", pady=(6, 0))
         row_ = ttk.Frame(frame)
-        row_.pack(fill="x")
+        row_.pack(fill="x", pady=(10, 0))
+
+        def on_active(name: str) -> None:
+            """ほかのアプリがクリックされたら、そのアプリを読み込む。"""
+            name_cb.configure(values=candidates())
+            name_cb.set(name)
+            hint_var.set(f"いま使った「{name}」を読み込みました。よければこの画面に戻って「追加」を押してください。")
+
+        def close() -> None:
+            if on_active in app_listeners:
+                app_listeners.remove(on_active)
+            dlg.destroy()
 
         def ok() -> None:
             name = name_cb.get().strip()
             if not name:
+                hint_var.set("アプリを選ぶか、名前を入力してください。")
                 return
             existing = next((a for a in app_targets(data) if app_name_matches(a, name)), None)
             try:
@@ -589,16 +719,29 @@ def run_gui(config_path: Path) -> int:
             if existing is None:
                 data.setdefault("app", {})[name] = {}
                 existing = name
-            dlg.destroy()
+            close()
             refresh_targets(existing)
             load_target(existing)
 
-        ttk.Button(row_, text="キャンセル", command=dlg.destroy).pack(side="right")
+        ttk.Button(row_, text="キャンセル", command=close).pack(side="right")
         ttk.Button(row_, text="追加", command=ok).pack(side="right", padx=6)
-        ttk.Button(row_, text="一覧を更新", command=lambda: name_cb.configure(values=candidates())).pack(side="left")
         name_cb.bind("<Return>", lambda e: ok())
+        dlg.protocol("WM_DELETE_WINDOW", close)
+
+        name_cb.configure(values=candidates())
+        latest = active_apps()
+        if latest:
+            name_cb.set(latest[0])
+            hint_var.set(
+                f"直前に使っていた「{latest[0]}」を読み込みました。"
+                "違うときは、使いたいアプリのウィンドウを一度クリックしてください。"
+            )
+        else:
+            hint_var.set("使いたいアプリのウィンドウを一度クリックすると、ここに読み込みます。")
+        app_listeners.append(on_active)
         dlg.wait_visibility()
         dlg.grab_set()
+        name_cb.focus_set()
 
     def delete_app() -> None:
         target = current["target"]
@@ -619,23 +762,107 @@ def run_gui(config_path: Path) -> int:
     refresh_targets(None)
     load_target(None)
 
-    # --- 保存 ---
-    def save() -> None:
+    # --- マクロ ---
+    def on_macros_changed(old: Optional[str], new: Optional[str]) -> None:
+        """マクロの追加・名前の変更・削除を、割り当ての一覧と各ボタンの設定に反映する。"""
         try:
             store_target()
-            text = dump_toml(cleaned_for_save(data), HEADER)
+        except (ValueError, tk.TclError):
+            pass
+        if old is not None:
+            rename_macro_refs(data, old, new)
+        choices[:] = action_choices(presets, data)
+        load_target(current["target"])
+
+    if not isinstance(data.get("macros"), dict):
+        data["macros"] = {}
+    build_macro_tab(macro_tab, data, presets, lambda: list(choices), on_macros_changed, mac=actions.IS_MAC)
+
+    # --- 保存 ---
+    def current_text(header: str) -> Optional[str]:
+        """画面の設定を設定ファイルの形にする。誤りがあればメッセージを出して None。"""
+        try:
+            store_target()
+            text = dump_toml(cleaned_for_save(data), header)
             parse_config_text(text)  # 書式の確認
         except (ConfigError, ValueError, TypeError, tk.TclError) as e:
+            messagebox.showerror("設定に誤りがあります", str(e))
+            return None
+        return text
+
+    def save() -> None:
+        text = current_text(HEADER)
+        if text is None:
+            return
+        try:
+            install_config(text, config_path)
+        except (ConfigError, OSError) as e:
             messagebox.showerror("保存できません", str(e))
             return
-        if config_path.exists():
-            backup = config_path.with_suffix(".bak")
-            try:
-                backup.write_text(config_path.read_text("utf-8"), "utf-8")
-            except OSError:
-                pass
-        config_path.write_text(text, "utf-8")
         saved_var.set(f"保存しました（{time.strftime('%H:%M:%S')}）。数秒以内に反映されます。")
+
+    def export_settings() -> None:
+        """画面に出ている設定を、ファイルに書き出す（バックアップや別の PC への移行用）。"""
+        text = current_text(export_header())
+        if text is None:
+            return
+        dest = filedialog.asksaveasfilename(
+            parent=root,
+            title="設定を書き出す",
+            initialfile=default_export_name(),
+            defaultextension=".toml",
+            filetypes=[("mouse-remap の設定", "*.toml"), ("すべてのファイル", "*")],
+        )
+        if not dest:
+            return
+        try:
+            Path(dest).write_text(text, "utf-8")
+        except OSError as e:
+            messagebox.showerror("書き出せません", str(e))
+            return
+        saved_var.set(f"設定を書き出しました: {dest}")
+
+    def import_settings() -> None:
+        """書き出した設定ファイルを読み込んで、いまの設定と置き換える。"""
+        src = filedialog.askopenfilename(
+            parent=root,
+            title="設定を読み込む",
+            filetypes=[("mouse-remap の設定", "*.toml"), ("すべてのファイル", "*")],
+        )
+        if not src:
+            return
+        try:
+            text = read_config_file(Path(src))
+            parse_config_text(text)
+        except (OSError, UnicodeDecodeError, ConfigError) as e:
+            messagebox.showerror("読み込めません", f"{Path(src).name} を読み込めませんでした（いまの設定は変更していません）。\n{e}")
+            return
+        if not messagebox.askyesno(
+            "設定を読み込む",
+            f"「{Path(src).name}」の設定で、いまの設定を置き換えますか？\n"
+            f"いまの設定は {config_path.with_suffix('.bak').name} に残します。画面で保存していない変更は消えます。",
+        ):
+            return
+        try:
+            backup = install_config(text, config_path)
+        except (ConfigError, OSError) as e:
+            messagebox.showerror("読み込めません", str(e))
+            return
+        reopen["notice"] = f"「{Path(src).name}」の設定を読み込みました。数秒以内に反映されます。" + (
+            f"（前の設定: {backup}）" if backup else ""
+        )
+        close_window()  # 読み込んだ設定で画面を開き直す
+
+    def close_window() -> None:
+        # 状態表示などの定期処理を止めてから閉じる（開き直したときに古い処理が動かないように）
+        for after_id in root.tk.splitlist(root.tk.call("after", "info")):
+            try:
+                root.after_cancel(after_id)
+            except tk.TclError:
+                pass
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", close_window)
 
     def open_file() -> None:
         from .cli import open_in_editor
@@ -643,16 +870,21 @@ def run_gui(config_path: Path) -> int:
         open_in_editor(config_path)
 
     bottom = ttk.Frame(root, padding=(10, 6, 10, 10))
-    bottom.pack(fill="x", side="bottom", before=outer)
-    saved_var = tk.StringVar(value=f"設定ファイル: {config_path}")
-    ttk.Label(bottom, textvariable=saved_var, wraplength=760, foreground="#555").pack(anchor="w", pady=(0, 6))
+    bottom.pack(fill="x", side="bottom", before=notebook)
+    saved_var = tk.StringVar(value=notice or f"設定ファイル: {config_path}")
+    reopen: Dict[str, Optional[str]] = {"notice": None}
+    ttk.Label(bottom, textvariable=saved_var, wraplength=820, foreground="#555").pack(anchor="w", pady=(0, 6))
     actions_row = ttk.Frame(bottom)
     actions_row.pack(fill="x")
-    ttk.Button(actions_row, text="閉じる", command=root.destroy).pack(side="right")
+    ttk.Button(actions_row, text="閉じる", command=close_window).pack(side="right")
     ttk.Button(actions_row, text="保存して反映", command=save).pack(side="right", padx=6)
     ttk.Button(actions_row, text="ファイルを直接編集", command=open_file).pack(side="right")
+    ttk.Button(actions_row, text="設定を書き出す…", command=export_settings).pack(side="left")
+    ttk.Button(actions_row, text="設定を読み込む…", command=import_settings).pack(side="left", padx=6)
 
     if load_error:
         messagebox.showwarning("設定ファイル", f"設定ファイルを読み込めませんでした。保存すると上書きされます。\n{load_error}")
     root.mainloop()
+    if reopen["notice"]:
+        return run_gui(config_path, reopen["notice"])
     return 0
