@@ -17,12 +17,10 @@
 from __future__ import annotations
 
 import logging
-import queue
 import subprocess
 import sys
-import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
@@ -63,9 +61,13 @@ class Output:
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
 
-    def run_job(self, job: Callable[[], None]) -> None:
-        """マクロなど時間のかかる処理を実行する。ここではその場で実行（実際の出力では別スレッド）。"""
-        job()
+    def play_macro(self, macro: "Macro") -> None:
+        """マクロを実行する。ここではその場で最後まで実行する。
+
+        常駐中は Engine がこれを差し替え、メインループで 1 手順ずつ実行する
+        （待ち時間の間もボタンの処理を止めないため。また Mac ではキー送出をメインスレッドで行う必要がある）。
+        """
+        macro.run(self)
 
 
 # --- キー名 -------------------------------------------------------------------
@@ -280,7 +282,7 @@ class Macro(Action):
         self.text = f"macro:{name}"
 
     def press(self, out: Output) -> None:
-        out.run_job(lambda: self.run(out))
+        out.play_macro(self)
 
     def run(self, out: Output) -> None:
         for i, step in enumerate(self.steps):
@@ -489,23 +491,6 @@ class PynputOutput(Output):
                 button = getattr(mouse.Button, "button8" if name == "back" else "button9", None)
             if button is not None:
                 self._buttons[name] = button
-        self._jobs: "queue.Queue[Callable[[], None]]" = queue.Queue(maxsize=20)
-        threading.Thread(target=self._job_loop, daemon=True).start()
-
-    def run_job(self, job: Callable[[], None]) -> None:
-        """マクロは別スレッドで順番に実行する（待ち時間の間もボタンの処理を止めないため）。"""
-        try:
-            self._jobs.put_nowait(job)
-        except queue.Full:
-            log.warning("マクロの実行待ちが多すぎるため、今回の分は実行しません")
-
-    def _job_loop(self) -> None:
-        while True:
-            job = self._jobs.get()
-            try:
-                job()
-            except Exception as e:  # pragma: no cover - Macro.run で記録済み
-                log.warning("マクロの実行に失敗しました: %s", e)
 
     def _resolve(self, key: str):
         kb = self._keyboard

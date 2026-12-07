@@ -411,29 +411,59 @@ back = "macro:署名"
 
 
 class MacroTest(unittest.TestCase):
-    def test_macro_runs_once_per_press_in_order(self):
+    def test_macro_runs_step_by_step_on_the_main_loop(self):
         eng, ch, mouse, out, clock = make(MACRO_CONFIG)
         self.assertEqual(mouse.reporting[0x0053], 0x01)  # マクロを割り当てたボタンは横取り
         ch.buttons(2, 0x0053)
-        eng.step(0)
-        self.assertEqual(
-            out.take(),
-            [
-                ("type", "お疲れさまです"),
-                ("sleep", 20),
-                ("down", "enter"),
-                ("up", "enter"),
-                ("sleep", 20),
-                ("sleep", 150),
-                ("down", "ctrl"),
-                ("down", "char:s"),
-                ("up", "char:s"),
-                ("up", "ctrl"),
-            ],
-        )
         ch.buttons(2)
         eng.step(0)
+        # 押した瞬間に 1 手順目。待ち時間の間もメインループ（ボタンの処理）は止まらない
+        self.assertEqual(out.take(), [("type", "お疲れさまです")])
+        clock.advance(0.02)
+        eng.step(0)
+        self.assertEqual(out.take(), [("down", "enter"), ("up", "enter")])
+        clock.advance(0.02)
+        eng.step(0)  # wait:150 が始まる
+        clock.advance(0.1)
+        eng.step(0)
+        self.assertEqual(out.take(), [])
+        self.assertAlmostEqual(eng._macro_wait(1.0), 0.05)  # 次の手順の時刻までだけ待つ
+        clock.advance(0.05)
+        eng.step(0)
+        self.assertEqual(out.take(), [("down", "ctrl"), ("down", "char:s"), ("up", "char:s"), ("up", "ctrl")])
+        clock.advance(1)
+        eng.step(0)
         self.assertEqual(out.take(), [])  # 離しても何もしない（押しっぱなしにならない）
+        self.assertEqual(eng._macro_wait(1.0), 1.0)
+
+    def test_presses_queue_macros_in_order(self):
+        eng, ch, mouse, out, clock = make(MACRO_CONFIG)
+        for _ in range(2):
+            ch.buttons(2, 0x0053)
+            ch.buttons(2)
+        eng.step(0)
+        for _ in range(40):
+            clock.advance(0.05)
+            eng.step(0)
+        events = [e for e in out.take() if e[0] == "type" or e == ("up", "ctrl")]
+        # 2 回押すと 2 回実行。2 回目は 1 回目が最後まで終わってから始まる
+        self.assertEqual(events, [("type", "お疲れさまです"), ("up", "ctrl")] * 2)
+        self.assertEqual(len(eng._macros), 0)
+
+    def test_engine_stops_macro_on_failed_step(self):
+        eng, ch, mouse, out, clock = make('[macros]\nx = ["text:a", "ctrl+c", "text:b"]\n[buttons]\nback = "macro:x"\n')
+
+        def broken(key):
+            raise ValueError("このOSでは使えないキーです")
+
+        out.key_down = broken
+        ch.buttons(2, 0x0053)
+        ch.buttons(2)
+        with self.assertLogs("mouse_remap.engine", "WARNING"):
+            for _ in range(5):
+                eng.step(0)
+                clock.advance(0.05)
+        self.assertEqual([e for e in out.take() if e[0] == "type"], [("type", "a")])
 
     def test_failed_step_stops_macro(self):
         from mouse_remap.actions import parse_macro_steps
