@@ -33,7 +33,8 @@ def setup_logging(verbose: bool, to_file: bool = True) -> None:
     root = logging.getLogger()
     root.setLevel(level)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S")
-    if sys.stderr is not None:  # pythonw で起動したときは None
+    # pythonw で起動したときは None。設定画面から常駐を起動したときは、画面には出さない
+    if sys.stderr is not None and not os.environ.get(service.BACKGROUND_ENV):
         h = logging.StreamHandler()
         h.setFormatter(fmt)
         root.addHandler(h)
@@ -41,7 +42,7 @@ def setup_logging(verbose: bool, to_file: bool = True) -> None:
         try:
             config_dir().mkdir(parents=True, exist_ok=True)
             fh = logging.handlers.RotatingFileHandler(
-                config_dir() / "mouse-remap.log", maxBytes=512 * 1024, backupCount=2, encoding="utf-8"
+                service.log_path(), maxBytes=512 * 1024, backupCount=2, encoding="utf-8"
             )
             fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
             root.addHandler(fh)
@@ -289,13 +290,23 @@ def cmd_check(args) -> int:
     return 0
 
 
-def _wait_started() -> int:
-    for _ in range(25):
+def _wait_started(timeout: float = 10.0) -> int:
+    """起動した常駐が、このコピーとして動き出すのを待つ。動かなければ、その理由を出す。"""
+    mine = service.identity()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         time.sleep(0.2)
-        if service.is_running():
-            print("mouse-remap を起動しました（ログ: %s）" % (config_dir() / "mouse-remap.log"))
-            return 0
-    print("起動を確認できませんでした。ログを確認してください: %s" % (config_dir() / "mouse-remap.log"))
+        status = service.read_status()
+        if service.is_running() and status is not None and service.running_mismatch(status, mine) is None:
+            break
+    if service.is_running():
+        print("mouse-remap を起動しました（ログ: %s）" % service.log_path())
+        return 0
+    print("mouse-remap を起動できませんでした。")
+    details = service.start_failure_details()
+    if details:
+        print(details)
+    print("ログ: %s\n      %s" % (service.start_log_path(), service.log_path()))
     return 1
 
 
@@ -414,6 +425,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     except ImportError as e:
         log.error("必要なライブラリがありません: %s\n  pip install -r requirements.txt を実行してください。", e)
         return 3
+    except Exception:
+        if command != "run":
+            raise
+        # 常駐は画面がないので、黙って止まらないよう必ずログに残す
+        log.exception("常駐が思わぬエラーで止まりました（このログを送ってもらえれば直します）")
+        return 4
 
 
 if __name__ == "__main__":  # pragma: no cover

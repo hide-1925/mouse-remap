@@ -190,14 +190,50 @@ def keep_responsive() -> None:
     log.debug("省電力の設定を変えられませんでした: %s", ctypes.get_last_error())
 
 
+BACKGROUND_ENV = "MOUSE_REMAP_BACKGROUND"
+
+
+def log_path() -> Path:
+    return config_dir() / "mouse-remap.log"
+
+
+def start_log_path() -> Path:
+    """常駐が、ログを書き始める前に止まったときのエラーの置き場所。"""
+    return config_dir() / "mouse-remap-start.log"
+
+
 def start_background() -> None:
     cmd = run_command()
-    kwargs = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "cwd": str(ROOT_DIR)}
+    config_dir().mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, **{BACKGROUND_ENV: "1"})
+    kwargs: Dict[str, Any] = {"stdin": subprocess.DEVNULL, "cwd": str(ROOT_DIR), "env": env}
     if IS_WINDOWS:
         kwargs["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED | NEW_GROUP | NO_WINDOW
     else:
         kwargs["start_new_session"] = True
-    subprocess.Popen(cmd, **kwargs)
+    try:
+        out = open(start_log_path(), "w", encoding="utf-8")
+    except OSError:  # 書けなくても起動はする
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+        return
+    with out:
+        subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, **kwargs)
+
+
+def _tail(path: Path, lines: int) -> List[str]:
+    try:
+        text = path.read_text("utf-8", errors="replace")
+    except OSError:
+        return []
+    return [line for line in text.splitlines() if line.strip()][-lines:]
+
+
+def start_failure_details() -> str:
+    """常駐を起動できなかったときに、原因として見せる文（起動直後のエラーか、ログの最後）。"""
+    early = _tail(start_log_path(), 12)
+    if early:
+        return "\n".join(early)
+    return "\n".join(_tail(log_path(), 8))
 
 
 def request_stop(wait: float = 6.0) -> bool:

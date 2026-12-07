@@ -223,6 +223,25 @@ def status_message(status: Optional[Dict[str, Any]], alive: bool, mismatch: Opti
     return "起動中：" + " / ".join(parts)
 
 
+WARNING_COLOR = "#c42b1c"
+START_TIMEOUT = 10.0  # 常駐を開始してから、動き出すのを待つ秒数
+
+
+def start_failure_message() -> str:
+    """常駐を開始できなかったときのダイアログの文。"""
+    details = service.start_failure_details()
+    lines = ["mouse-remap の常駐が動き出しませんでした。"]
+    if details:
+        lines += ["", "記録されていた内容:", details]
+    lines += [
+        "",
+        "次のファイルを送ってもらえれば原因を調べられます:",
+        f"  {service.start_log_path()}",
+        f"  {service.log_path()}",
+    ]
+    return "\n".join(lines)
+
+
 def read_status() -> Tuple[List[Dict[str, Any]], bool]:
     data = read_status_data()
     if data is None:
@@ -330,13 +349,18 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
         status = read_status_data()
         alive = status is not None and service.is_running()
         mismatch = service.running_mismatch(status, mine) if alive else None
-        status_var.set(status_message(status, alive, mismatch))
+        show_status(status_message(status, alive, mismatch))
         if reschedule:
             root.after(3000, refresh_status)
 
+    def show_status(text: str) -> None:
+        status_var.set(text)
+        status_label.configure(foreground=WARNING_COLOR if text.startswith("⚠") else "")
+
     top = ttk.Frame(root, padding=(10, 8))
     top.pack(fill="x")
-    ttk.Label(top, textvariable=status_var, wraplength=820).pack(anchor="w")
+    status_label = ttk.Label(top, textvariable=status_var, wraplength=820)
+    status_label.pack(anchor="w")
     service_row = ttk.Frame(top)
     service_row.pack(fill="x", pady=(6, 0))
 
@@ -356,18 +380,36 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
             autostart_var.set(True)
             toggle_autostart()
 
+    def watch_start(deadline: float, then=None) -> None:
+        """起動した常駐が、この画面と同じコピーとして動き出したか確かめる。だめなら理由を見せる。"""
+        status = read_status_data()
+        if service.is_running() and status is not None and service.running_mismatch(status, mine) is None:
+            refresh_status(reschedule=False)
+            if then:
+                then()
+            return
+        if time.monotonic() < deadline:
+            root.after(500, lambda: watch_start(deadline, then))
+            return
+        refresh_status(reschedule=False)
+        if service.is_running():
+            return  # 動いてはいる（状態ファイルを書けない、など）。表示は上の状態欄に任せる
+        messagebox.showerror("常駐を開始できませんでした", start_failure_message(), parent=root)
+
     def start_service() -> None:
         try:
             if current_mismatch():
                 restart_service()
                 return
-            if not service.is_running():
-                service.start_background()
+            if service.is_running():
+                refresh_status(reschedule=False)
+                return
+            service.start_background()
         except OSError as e:
             messagebox.showerror("起動できません", str(e))
             return
-        root.after(1500, lambda: refresh_status(reschedule=False))
-        root.after(1600, ask_autostart)
+        show_status("常駐を開始しています…")
+        root.after(500, lambda: watch_start(time.monotonic() + START_TIMEOUT, ask_autostart))
 
     def restart_service() -> None:
         try:
@@ -377,8 +419,8 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
         except OSError as e:
             messagebox.showerror("起動できません", str(e))
             return
-        status_var.set("常駐を起動し直しています…")
-        root.after(2000, lambda: refresh_status(reschedule=False))
+        show_status("常駐を起動し直しています…")
+        root.after(500, lambda: watch_start(time.monotonic() + START_TIMEOUT))
 
     def stop_service() -> None:
         if service.is_running() and not service.request_stop():
