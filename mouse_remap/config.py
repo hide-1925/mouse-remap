@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from . import actions
 from .actions import NATIVE, Action
-from .controls import cid_from_name
+from .controls import cid_from_name, cid_key
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -196,31 +196,139 @@ def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]
     return result
 
 
+APP_KEYS = ("buttons", "thumbwheel")  # アプリごとに変えられる項目
+APP_THUMBWHEEL_KEYS = ("mode", "up", "down", "step")
+
+
+def normalize_buttons(table: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """[buttons] を {名前: {click/up/down/left/right: 動作}} の形にそろえる。
+
+    共通の設定とアプリごとの設定を「方向ごと」に重ねられるようにするため。
+    別名（smartshift → shift など）も正式な名前にそろえる。
+    """
+    result: Dict[str, Dict[str, Any]] = {}
+    for name, value in table.items():
+        cid = cid_from_name(str(name))
+        key = cid_key(cid) if cid is not None else str(name)
+        entry = dict(value) if isinstance(value, dict) else {"click": value}
+        result[key] = {**result.get(key, {}), **entry}
+    return result
+
+
+def _normalized(table: Dict[str, Any]) -> Dict[str, Any]:
+    result = {k: v for k, v in table.items() if k not in ("device", "app")}
+    if isinstance(result.get("buttons"), dict):
+        result["buttons"] = normalize_buttons(result["buttons"])
+    return result
+
+
+def app_name_matches(key: str, app_name: str) -> bool:
+    """設定の名前とアプリ名が同じか。大文字小文字と末尾の .exe は区別しない。"""
+
+    def norm(value: str) -> str:
+        value = value.strip().lower()
+        return value[:-4] if value.endswith(".exe") else value
+
+    return bool(app_name) and norm(key) == norm(app_name)
+
+
+def _app_tables(table: Dict[str, Any], where: str) -> List[tuple]:
+    apps = table.get("app", {})
+    if not isinstance(apps, dict):
+        raise ConfigError(f"{where}app: [app.\"アプリ名\"] の形で書いてください")
+    result = []
+    for name, app in apps.items():
+        place = f"{where}app.{name}"
+        if not isinstance(app, dict):
+            raise ConfigError(f"{place}: テーブルで書いてください")
+        for key in app:
+            if key not in APP_KEYS:
+                hint = ""
+                if isinstance(app[key], dict):
+                    hint = f'（名前に「.」があるときは [app."{name}.{key}".buttons] のように "" で囲んでください）'
+                raise ConfigError(f"{place}.{key}: アプリごとに設定できるのは buttons と thumbwheel だけです{hint}")
+        for key in app.get("thumbwheel", {}):
+            if key not in APP_THUMBWHEEL_KEYS:
+                raise ConfigError(
+                    f"{place}.thumbwheel.{key}: アプリごとに設定できるのは {', '.join(APP_THUMBWHEEL_KEYS)} です"
+                )
+        result.append((name, _normalized(app)))
+    return result
+
+
 class Config:
-    """読み込んだ設定。デバイス名ごとの上書き（[device."名前"]）にも対応する。"""
+    """読み込んだ設定。
+
+    重ねる順番: 共通の設定 → [device."マウス名"] → [app."アプリ名"]
+    アプリの設定で決めていないボタン（方向）は、共通の設定がそのまま使われる。
+    """
 
     def __init__(self, data: Dict[str, Any], mac: Optional[bool] = None):
         self.data = data
         self.mac = actions.IS_MAC if mac is None else mac
-        base = {k: v for k, v in data.items() if k != "device"}
-        self._base = base
+        self._base = _normalized(data)
+        self._apps = _app_tables(data, "")
         self._overrides: List[tuple] = []
-        for name, table in data.get("device", {}).items():
+        devices = data.get("device", {})
+        if not isinstance(devices, dict):
+            raise ConfigError('device: [device."マウス名"] の形で書いてください')
+        for name, table in devices.items():
             if not isinstance(table, dict):
                 raise ConfigError(f"device.{name}: テーブルで書いてください")
-            self._overrides.append((name.lower(), table))
+            self._overrides.append((name.lower(), _normalized(table), _app_tables(table, f"device.{name}.")))
+        self._cache: Dict[tuple, Profile] = {}
         # 書式の誤りは読み込み時にまとめて検出する
-        build_profile(base, self.mac)
-        for name, table in self._overrides:
-            build_profile(deep_merge(base, table), self.mac)
+        build_profile(self._base, self.mac)
+        for app_name, app in self._apps:
+            build_profile(deep_merge(self._base, app), self.mac)
+        for _, table, apps in self._overrides:
+            merged = deep_merge(self._base, table)
+            build_profile(merged, self.mac)
+            for app_name, app in self._apps + apps:
+                build_profile(deep_merge(merged, app), self.mac)
 
-    def profile_for(self, device_name: str) -> Profile:
+    def app_names(self) -> List[str]:
+        names = [n for n, _ in self._apps]
+        for _, _, apps in self._overrides:
+            names += [n for n, _ in apps if n not in names]
+        return names
+
+    def has_app_settings(self) -> bool:
+        return bool(self.app_names())
+
+    def _merged(self, device_name: str, app_name: Optional[str]) -> Dict[str, Any]:
         merged = self._base
+        apps = list(self._apps)
         lname = device_name.lower()
-        for name, table in self._overrides:
+        for name, table, device_apps in self._overrides:
             if name in lname:
                 merged = deep_merge(merged, table)
-        return build_profile(merged, self.mac)
+                apps += device_apps
+        if app_name:
+            for name, table in apps:
+                if app_name_matches(name, app_name):
+                    merged = deep_merge(merged, table)
+        return merged
+
+    def matching_app(self, device_name: str, app_name: Optional[str]) -> Optional[str]:
+        """そのアプリ用の設定があれば、設定ファイル上の名前を返す。"""
+        if not app_name:
+            return None
+        lname = device_name.lower()
+        apps = list(self._apps)
+        for name, _table, device_apps in self._overrides:
+            if name in lname:
+                apps += device_apps
+        for name, _ in apps:
+            if app_name_matches(name, app_name):
+                return name
+        return None
+
+    def profile_for(self, device_name: str, app_name: Optional[str] = None) -> Profile:
+        key = (device_name.lower(), self.matching_app(device_name, app_name))
+        if key not in self._cache:
+            self._cache[key] = build_profile(self._merged(device_name, key[1]), self.mac)
+        return self._cache[key]
 
 
 def parse_config_text(text: str, mac: Optional[bool] = None) -> Config:
@@ -300,6 +408,20 @@ sensitivity = 10      # smartshift のとき、高速回転に切り替わる速
 [pointer]
 dpi = 0               # ポインターの速さ（DPI）。0 = 変更しない（例: 1000, 1600, 2000）
 
+# アプリごとの設定（Logi Options+ の「アプリ固有の設定」と同じ）
+# そのアプリで書かなかったボタン・方向には、上の共通の設定が使われます。
+# 名前は Windows では実行ファイル名（例: "EXCEL.EXE"、"chrome.exe"）、Mac ではアプリ名（例: "Microsoft Excel"）。
+# 動いているアプリの名前は、設定画面の「アプリを追加」で確認できます。
+# アプリごとに変えられるのは [buttons] と [thumbwheel]（mode / up / down / step）です。
+# [app."EXCEL.EXE".buttons]
+# back = "undo"
+# forward = "redo"
+#
+# [app."chrome.exe".thumbwheel]
+# mode = "actions"
+# up = "prev_tab"
+# down = "next_tab"
+
 # デバイスごとの上書き。名前の一部で指定します（例: "MX Master 4"）
 # [device."MX Master 4".buttons]
 # back = "copy"
@@ -311,7 +433,7 @@ dpi = 0               # ポインターの速さ（DPI）。0 = 変更しない�
 
 
 def _toml_key(key: str) -> str:
-    if key and all(c.isalnum() or c in "_-" for c in key):
+    if key and all(c.isascii() and (c.isalnum() or c in "_-") for c in key):
         return key
     return _toml_value(key)
 

@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import hidpp
-from .actions import NATIVE, Action, Output
-from .config import Config, ConfigError, Profile, load_config
+from .actions import NATIVE, Action, MouseButton, Output
+from .config import ButtonBinding, Config, ConfigError, Profile, load_config
 from .controls import cid_key, cid_label
 from .hidpp import Bus, ControlInfo, Device, Feature, HidppError
 
@@ -26,9 +26,16 @@ SLOT_PROBE_INTERVAL = 60.0  # レシーバーの空きスロットを確認す�
 CONFIG_POLL_INTERVAL = 2.0
 
 
+# 横取りしたボタンが「標準の動作」のときに代わりに送るマウスボタン
+NATIVE_MOUSE_BUTTONS = {0x0050: "left", 0x0051: "right", 0x0052: "middle", 0x0053: "back", 0x0056: "forward"}
+SHIFT_BUTTON = 0x00C4
+RECENT_APPS = 20
+
+
 @dataclass
 class GestureState:
     cid: int
+    binding: Optional[ButtonBinding] = None  # 押した時点の割り当て（途中でアプリが変わっても使う）
     dx: int = 0
     dy: int = 0
     fired: bool = False
@@ -41,11 +48,15 @@ class ManagedDevice:
     device: Device
     name: str = ""
     active: bool = False
-    profile: Optional[Profile] = None
+    profile: Optional[Profile] = None  # いま前面のアプリに対する割り当て
+    base_profile: Optional[Profile] = None  # 共通の設定（SmartShift・DPI などはこちら）
     controls: List[ControlInfo] = field(default_factory=list)
-    diverted: Set[int] = field(default_factory=set)
+    diverted: Dict[int, bool] = field(default_factory=dict)  # 横取り中のボタン → raw XY も受け取るか
+    pending_divert: bool = False  # ボタンを離してから横取りの設定を変える
+    has_thumbwheel: bool = False
     thumbwheel_diverted: bool = False
-    thumbwheel_step: int = 15
+    thumbwheel_invert: bool = False
+    thumbwheel_auto_step: int = 15
     pressed: Set[int] = field(default_factory=set)
     held: Dict[int, Action] = field(default_factory=dict)
     gesture: Optional[GestureState] = None
@@ -100,6 +111,10 @@ class Engine:
         self._last_config_poll = 0.0
         self.monitor: Optional[Callable[[str], None]] = None  # monitor コマンド用
         self.stop_requested: Optional[Callable[[], bool]] = None  # stop コマンドからの終了依頼
+        self.app_provider: Optional[Callable[[], Optional[str]]] = None  # 前面のアプリ名を返す関数
+        self.current_app: Optional[str] = None
+        self.recent_apps: List[str] = []  # 最近使ったアプリ（設定画面の「アプリを追加」用）
+        self._app_watcher = None
 
     # --- 外部からの操作 ---------------------------------------------------------
 
@@ -257,47 +272,31 @@ class Engine:
 
     def _apply_profile(self, md: ManagedDevice) -> None:
         dev = md.device
-        profile = self.config.profile_for(md.name)
-        md.profile = profile
+        base = self.config.profile_for(md.name)
+        md.base_profile = base
+        md.profile = self.config.profile_for(md.name, self.current_app)
+        md.pending_divert = False
         self._release_all(md)
 
-        # ボタン
         controls = {c.cid: c for c in md.controls}
-        for cid, binding in profile.buttons.items():
+        for cid, binding in md.profile.buttons.items():
             if binding.diverted and cid not in controls:
                 log.warning("%s: このマウスには %s がありません", md.name, cid_label(cid))
-        for c in md.controls:
-            if not c.divertable:
-                continue
-            binding = profile.buttons.get(c.cid)
-            if self.monitor is not None:
-                # 左右クリックまで横取りすると操作できなくなるので除外する
-                want, raw = c.cid not in (0x0050, 0x0051), c.raw_xy
-            elif binding is not None and binding.diverted:
-                want, raw = True, binding.has_gestures and c.raw_xy
-                if binding.has_gestures and not c.raw_xy:
-                    log.warning("%s: %s はジェスチャーに対応していません", md.name, cid_label(c.cid))
-            else:
-                want, raw = False, False
-            if want:
-                dev.set_cid_reporting(c.cid, True, raw)
-                md.diverted.add(c.cid)
-            else:
-                # 以前の設定（ほかのソフトを含む）で横取りされたままにならないよう戻す
-                dev.set_cid_reporting(c.cid, False)
+            elif cid in controls and binding.has_gestures and controls[cid].divertable and not controls[cid].raw_xy:
+                log.warning("%s: %s はジェスチャーに対応していません", md.name, cid_label(cid))
 
-        # サムホイール
-        tw = profile.thumbwheel
+        # サムホイール（向きは共通の設定だけ）
         info = dev.thumbwheel_info()
-        if info is not None:
-            divert = tw.divert or self.monitor is not None
-            invert = bool(tw.invert)
-            dev.set_thumbwheel(divert, invert)
-            md.thumbwheel_diverted = divert
-            if tw.step:
-                md.thumbwheel_step = tw.step
-            else:
-                md.thumbwheel_step = max(1, round(info["diverted_res"] / 12)) if info["diverted_res"] else 15
+        md.has_thumbwheel = info is not None
+        md.thumbwheel_invert = bool(base.thumbwheel.invert)
+        if info is not None and info["diverted_res"]:
+            md.thumbwheel_auto_step = max(1, round(info["diverted_res"] / 12))
+
+        # ボタンとサムホイールの横取り（以前の設定やほかのソフトの設定も含めて、すべて書き直す）
+        self._sync_diversion(md, force=True)
+
+        # ここから下はマウス本体の設定なので、アプリごとには変えず共通の設定を使う
+        profile = base
 
         # SmartShift
         ss = profile.smartshift
@@ -332,6 +331,95 @@ class Engine:
                 dpi = min(choices, key=lambda v: abs(v - profile.dpi))
             dev.set_dpi(dpi)
 
+    def _desired_diversion(self, md: ManagedDevice) -> Tuple[Dict[int, bool], bool]:
+        """いまの割り当てで横取りが必要なボタン（→ raw XY も必要か）と、サムホイールを横取りするか。"""
+        wanted: Dict[int, bool] = {}
+        profile = md.profile
+        for c in md.controls:
+            if not c.divertable:
+                continue
+            if self.monitor is not None:
+                # 左右クリックまで横取りすると操作できなくなるので除外する
+                if c.cid not in (0x0050, 0x0051):
+                    wanted[c.cid] = c.raw_xy
+                continue
+            binding = profile.buttons.get(c.cid) if profile else None
+            if binding is not None and binding.diverted:
+                wanted[c.cid] = binding.has_gestures and c.raw_xy
+        thumb = md.has_thumbwheel and (self.monitor is not None or bool(profile and profile.thumbwheel.divert))
+        return wanted, thumb
+
+    def _sync_diversion(self, md: ManagedDevice, force: bool = False) -> None:
+        """横取りの設定を、いまの割り当てに合わせる（変わったボタンだけ書き込む）。"""
+        dev = md.device
+        wanted, thumb = self._desired_diversion(md)
+        for c in md.controls:
+            if not c.divertable:
+                continue
+            want = wanted.get(c.cid)
+            have = md.diverted.get(c.cid)
+            if not force and want == have:
+                continue
+            if want is not None:
+                dev.set_cid_reporting(c.cid, True, want)
+                md.diverted[c.cid] = want
+            else:
+                dev.set_cid_reporting(c.cid, False)
+                md.diverted.pop(c.cid, None)
+        if md.has_thumbwheel and (force or thumb != md.thumbwheel_diverted):
+            dev.set_thumbwheel(thumb, md.thumbwheel_invert)
+            md.thumbwheel_diverted = thumb
+            md.wheel_acc = 0
+        md.pending_divert = False
+
+    # --- アプリごとの設定 -------------------------------------------------------
+
+    def set_app(self, name: Optional[str], defer: bool = False) -> None:
+        """前面のアプリが変わったときに呼ぶ。各マウスの割り当てを切り替える。"""
+        if not name or name == self.current_app:
+            return
+        self.current_app = name
+        self._remember_app(name)
+        for ch in self.channels.values():
+            for md in ch.devices.values():
+                if not md.active or md.profile is None:
+                    continue
+                profile = self.config.profile_for(md.name, name)
+                if profile is md.profile:
+                    continue  # 割り当てが同じ（どちらも共通の設定など）
+                md.profile = profile
+                log.info("%s: %s 用の割り当てに切り替えました", md.name, self.config.matching_app(md.name, name) or "共通")
+                if defer or md.pressed or md.gesture or md.held:
+                    md.pending_divert = True
+                else:
+                    self._try_sync(md)
+        self._write_status()
+
+    def _remember_app(self, name: str) -> None:
+        if name in self.recent_apps:
+            self.recent_apps.remove(name)
+        self.recent_apps.insert(0, name)
+        del self.recent_apps[RECENT_APPS:]
+
+    def _try_sync(self, md: ManagedDevice) -> None:
+        try:
+            self._sync_diversion(md)
+        except HidppError as e:
+            log.info("%s: 割り当ての切り替えに失敗しました（次の接続時に設定します）: %s", md.name, e)
+            self._mark_inactive(md)
+            self._schedule(md.channel_id, md.number, RECONNECT_DELAY)
+
+    def _refresh_app(self) -> None:
+        """ボタンを押した瞬間の前面アプリを確かめる（切り替え直後に押した場合のため）。"""
+        if self.app_provider is None or self.monitor is not None:
+            return
+        try:
+            name = self.app_provider()
+        except Exception:
+            return
+        if name and name != self.current_app:
+            self.set_app(name, defer=True)
+
     def restore_device(self, md: ManagedDevice) -> None:
         """横取りしたボタンを元に戻す（終了時）。"""
         self._release_all(md)
@@ -342,8 +430,7 @@ class Engine:
                 md.device.set_cid_reporting(cid, False)
             md.diverted.clear()
             if md.thumbwheel_diverted:
-                invert = bool(md.profile and md.profile.thumbwheel.invert)
-                md.device.set_thumbwheel(False, invert)
+                md.device.set_thumbwheel(False, md.thumbwheel_invert)
                 md.thumbwheel_diverted = False
         except HidppError as e:
             log.debug("%s: 元に戻せませんでした: %s", md.name, e)
@@ -419,13 +506,18 @@ class Engine:
 
     def _on_buttons(self, md: ManagedDevice, cids: List[int]) -> None:
         now = set(cids)
-        for cid in [c for c in cids if c not in md.pressed]:
+        new = [c for c in cids if c not in md.pressed]
+        if new:
+            self._refresh_app()
+        for cid in new:
             self._button_down(md, cid)
         for cid in [c for c in md.pressed if c not in now]:
             self._button_up(md, cid)
         md.pressed = now
+        if md.pending_divert and not now and md.gesture is None and not md.held:
+            self._try_sync(md)
 
-    def _binding(self, md: ManagedDevice, cid: int):
+    def _binding(self, md: ManagedDevice, cid: int) -> Optional[ButtonBinding]:
         return md.profile.buttons.get(cid) if md.profile else None
 
     def _button_down(self, md: ManagedDevice, cid: int) -> None:
@@ -434,19 +526,33 @@ class Engine:
             md.gesture = GestureState(cid)
             return
         binding = self._binding(md, cid)
-        if binding is None:
+        if binding is not None and binding.has_gestures:
+            md.gesture = GestureState(cid, binding)
             return
-        if binding.has_gestures:
-            md.gesture = GestureState(cid)
-            return
-        action = binding.click
+        action = binding.click if binding is not None else NATIVE
         if action is NATIVE:
-            return
+            # このアプリでは「標準の動作」なのに、横取りの切り替えが間に合わなかった場合
+            if cid in NATIVE_MOUSE_BUTTONS:
+                action = MouseButton(NATIVE_MOUSE_BUTTONS[cid])
+            elif cid == SHIFT_BUTTON:
+                self._toggle_ratchet(md)
+                return
+            else:
+                return
         if action.holdable:
             self._do(action.press)
             md.held[cid] = action
         else:
             self._do(action.trigger)
+
+    def _toggle_ratchet(self, md: ManagedDevice) -> None:
+        """モードシフトボタン本来の動作（ラチェット ⇔ フリースピン）を代わりに行う。"""
+        try:
+            state = md.device.get_smartshift()
+            if state is not None:
+                md.device.set_smartshift(1 if state.mode == 2 else 2, 0)
+        except HidppError as e:
+            log.debug("%s: ラチェットを切り替えられませんでした: %s", md.name, e)
 
     def _button_up(self, md: ManagedDevice, cid: int) -> None:
         if self.monitor is not None:
@@ -462,10 +568,8 @@ class Engine:
         g = md.gesture
         if g is not None and g.cid == cid:
             md.gesture = None
-            if not g.fired:
-                binding = self._binding(md, cid)
-                if binding is not None and binding.click is not NATIVE:
-                    self._do(binding.click.trigger)
+            if not g.fired and g.binding is not None and g.binding.click is not NATIVE:
+                self._do(g.binding.click.trigger)
 
     def _on_raw_xy(self, md: ManagedDevice, dx: int, dy: int) -> None:
         g = md.gesture
@@ -483,8 +587,7 @@ class Engine:
         else:
             direction = "down" if g.dy > 0 else "up"
         g.fired = True
-        binding = self._binding(md, g.cid)
-        action = binding.gestures.get(direction) if binding else None
+        action = g.binding.gestures.get(direction) if g.binding else None
         log.debug("%s: ジェスチャー %s", md.name, direction)
         if action is not None:
             self._do(action.trigger)
@@ -496,13 +599,13 @@ class Engine:
             if rotation:
                 self.monitor(f"[{md.name}] サムホイール: {rotation:+d}")
             return
-        if md.profile is None or not md.thumbwheel_diverted:
+        if md.profile is None or not md.thumbwheel_diverted or not md.profile.thumbwheel.divert:
             return
         if status == 1:
             md.wheel_acc = 0
         md.wheel_acc += rotation
         tw = md.profile.thumbwheel
-        step = md.thumbwheel_step
+        step = tw.step or md.thumbwheel_auto_step
         while md.wheel_acc <= -step:
             md.wheel_acc += step
             if tw.up is not None:
@@ -630,7 +733,14 @@ class Engine:
         try:
             self.status_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.status_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"updated": time.time(), "devices": devices}, ensure_ascii=False, indent=2), "utf-8")
+            status = {
+                "updated": time.time(),
+                "app": self.current_app,
+                "app_settings": self.config.matching_app("", self.current_app),
+                "recent_apps": self.recent_apps,
+                "devices": devices,
+            }
+            tmp.write_text(json.dumps(status, ensure_ascii=False, indent=2), "utf-8")
             tmp.replace(self.status_path)
         except OSError as e:
             log.debug("状態ファイルを書けませんでした: %s", e)
@@ -653,6 +763,8 @@ class Engine:
                 self.reload()
             elif kind == "discovered":
                 self._open_new(ev[1])
+            elif kind == "app":
+                self.set_app(ev[1])
             try:
                 ev = self.events.get_nowait()
             except queue.Empty:
@@ -661,6 +773,17 @@ class Engine:
 
     def run(self) -> None:
         log.info("mouse-remap を開始しました（Ctrl+C で終了）")
+        if self.app_provider is not None and self.monitor is None:
+            from .foreground import AppWatcher
+
+            try:
+                self.current_app = self.app_provider()
+            except Exception:
+                self.current_app = None
+            if self.current_app:
+                self._remember_app(self.current_app)
+            self._app_watcher = AppWatcher(self.app_provider, lambda name: self.events.put(("app", name)))
+            self._app_watcher.start()
         self._rescan()
         if self._discover is not None:
             threading.Thread(target=self._discovery_loop, daemon=True).start()
@@ -673,6 +796,8 @@ class Engine:
             self.shutdown()
 
     def shutdown(self) -> None:
+        if self._app_watcher is not None:
+            self._app_watcher.stop()
         for ch in list(self.channels.values()):
             for md in ch.devices.values():
                 self.restore_device(md)

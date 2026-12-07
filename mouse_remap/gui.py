@@ -1,16 +1,24 @@
-"""設定画面（tkinter）。保存すると、常駐中の mouse-remap が自動で読み込み直す."""
+"""設定画面（tkinter）。保存すると、常駐中の mouse-remap が自動で読み込み直す.
+
+Logi Options+ と同じように、「すべてのアプリ（共通）」の割り当てと、
+アプリごとの割り当てを切り替えて編集できる。アプリ側で「共通の設定を使う」のままの
+ボタン（方向）には、共通の割り当てが使われる。
+"""
 
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import actions, service
 from .config import (
     GESTURE_DIRECTIONS,
     ConfigError,
+    app_name_matches,
     config_dir,
     dump_toml,
     parse_config_text,
@@ -26,11 +34,18 @@ except ImportError:  # pragma: no cover
 SEP = " — "
 DEFAULT_BUTTONS = ["gesture", "back", "forward", "middle", "shift"]
 DIRECTION_LABELS = {"click": "クリック", "up": "上へ", "down": "下へ", "left": "左へ", "right": "右へ"}
+COMMON_LABEL = "すべてのアプリ（共通）"
+INHERIT_PREFIX = "↩ 共通の設定を使う"
+THUMBWHEEL_MODES = {"native": "横スクロール（標準）", "actions": "下の動作を実行"}
+OWN_PROCESS_NAMES = {"mouse-remap", "mouse-remap.exe"}
 
 HEADER = """\
 # mouse-remap 設定ファイル（設定画面から保存）
 # 書き方は README を参照してください。保存すると数秒以内に反映されます。
 """
+
+
+# --- 画面の表示と設定の値の変換（tkinter なしでテストできるように分けてある） ------------
 
 
 def action_to_display(value: Optional[str], presets: Dict[str, str]) -> str:
@@ -42,20 +57,108 @@ def action_to_display(value: Optional[str], presets: Dict[str, str]) -> str:
     return str(value)
 
 
-def display_to_action(text: str) -> str:
+def inherit_display(common_value: Optional[str], presets: Dict[str, str]) -> str:
+    return f"{INHERIT_PREFIX}（{action_to_display(common_value, presets)}）"
+
+
+def display_to_action(text: str) -> Optional[str]:
+    """画面の文字を設定の値に。「共通の設定を使う」は None（設定ファイルに書かない）。"""
     text = text.strip()
+    if text.startswith(INHERIT_PREFIX):
+        return None
     if SEP in text:
         return text.split(SEP, 1)[0].strip()
     return text or "native"
 
 
-def read_status() -> Tuple[List[Dict[str, Any]], bool]:
+def canonical_button(name: str) -> str:
+    cid = cid_from_name(name)
+    return cid_key(cid) if cid is not None else name
+
+
+def find_button(table: Dict[str, Any], name: str) -> Any:
+    """[buttons] から、別名（smartshift → shift など）も含めてボタンの設定を探す。"""
+    for key, value in table.items():
+        if key == name or canonical_button(key) == name:
+            return value
+    return None
+
+
+def button_value(table: Dict[str, Any], name: str, key: str) -> Optional[str]:
+    """ボタン name の click / up / down / left / right の設定。書かれていなければ None。"""
+    value = find_button(table, name)
+    if isinstance(value, dict):
+        return value.get(key)
+    if value is not None and key == "click":
+        return value
+    return None
+
+
+def merge_buttons(old: Dict[str, Any], screen: Dict[str, Dict[str, Optional[str]]]) -> Dict[str, Any]:
+    """画面の値で [buttons] を作り直す。
+
+    値が None の方向は書かない（アプリの設定では「共通の設定を使う」）。
+    画面に出ていないボタン（手で書いた設定）はそのまま残す。
+    """
+    result: Dict[str, Any] = {}
+    for name, values in screen.items():
+        kept = {k: v for k, v in values.items() if v is not None}
+        if not kept:
+            continue
+        result[name] = kept["click"] if list(kept) == ["click"] else kept
+    for key, value in old.items():
+        if canonical_button(key) not in screen and key not in result:
+            result[key] = value
+    return result
+
+
+def merge_table(old: Dict[str, Any], screen: Dict[str, Any]) -> Dict[str, Any]:
+    """画面の値で表を更新する。None の項目は消し、画面にない項目は残す。"""
+    result = {k: v for k, v in screen.items() if v is not None}
+    for key, value in old.items():
+        if key not in screen:
+            result[key] = value
+    return result
+
+
+def app_targets(data: Dict[str, Any]) -> List[str]:
+    """設定ファイルにあるアプリ（[app."名前"]）の一覧。"""
+    apps = data.get("app", {})
+    if not isinstance(apps, dict):
+        return []
+    return [name for name, table in apps.items() if isinstance(table, dict)]
+
+
+def app_candidates(recent: Iterable[str], running: Iterable[str], exclude: Iterable[str] = ()) -> List[str]:
+    """「アプリを追加」の候補。最近使ったアプリ → 開いているアプリの順。重複と自分自身は除く。"""
+    skip = {n.lower() for n in OWN_PROCESS_NAMES} | {n.lower() for n in exclude}
+    result: List[str] = []
+    seen = set()
+    for name in list(recent) + list(running):
+        if not name or name.lower() in skip:
+            continue
+        norm = name.lower()[:-4] if name.lower().endswith(".exe") else name.lower()
+        if norm in seen:
+            continue
+        seen.add(norm)
+        result.append(name)
+    return result
+
+
+def read_status_data() -> Optional[Dict[str, Any]]:
     path = config_dir() / "status.json"
     try:
         data = json.loads(path.read_text("utf-8"))
-        return data.get("devices", []), True
     except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def read_status() -> Tuple[List[Dict[str, Any]], bool]:
+    data = read_status_data()
+    if data is None:
         return [], False
+    return data.get("devices", []), True
 
 
 def button_names(config_data: Dict[str, Any], devices: List[Dict[str, Any]]) -> List[Tuple[str, bool]]:
@@ -68,12 +171,31 @@ def button_names(config_data: Dict[str, Any], devices: List[Dict[str, Any]]) -> 
             if c.get("divertable") and c.get("cid") not in (0x0050, 0x0051):
                 key = c.get("key") or cid_key(c["cid"])
                 names[key] = names.get(key, False) or bool(c.get("gesture"))
-    for name, value in config_data.get("buttons", {}).items():
-        cid = cid_from_name(name)
-        key = cid_key(cid) if cid is not None else name
-        if key not in names:
-            names[key] = isinstance(value, dict) and any(k in value for k in GESTURE_DIRECTIONS)
+    tables = [config_data.get("buttons", {})]
+    for app in app_targets(config_data):
+        tables.append(config_data["app"][app].get("buttons", {}))
+    for table in tables:
+        if not isinstance(table, dict):
+            continue
+        for name, value in table.items():
+            key = canonical_button(name)
+            has_directions = isinstance(value, dict) and any(k in value for k in GESTURE_DIRECTIONS)
+            names[key] = names.get(key, False) or has_directions
     return list(names.items())
+
+
+def cleaned_for_save(data: Dict[str, Any]) -> Dict[str, Any]:
+    result = dict(data)
+    if not result.get("app"):
+        result.pop("app", None)
+    return result
+
+
+def _own_process_names() -> List[str]:
+    return [os.path.basename(sys.executable)]
+
+
+# --- 画面 ---------------------------------------------------------------------------
 
 
 def run_gui(config_path: Path) -> int:
@@ -83,7 +205,7 @@ def run_gui(config_path: Path) -> int:
     if not config_path.exists():
         write_default_config(config_path)
     try:
-        data = tomllib.loads(config_path.read_text("utf-8"))
+        data: Dict[str, Any] = tomllib.loads(config_path.read_text("utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as e:
         data = {}
         load_error: Optional[str] = str(e)
@@ -96,7 +218,7 @@ def run_gui(config_path: Path) -> int:
 
     root = tk.Tk()
     root.title("mouse-remap 設定")
-    root.geometry("780x740")
+    root.geometry("800x780")
     style = ttk.Style(root)
     try:
         style.theme_use("vista" if "vista" in style.theme_names() else style.theme_use())
@@ -125,7 +247,7 @@ def run_gui(config_path: Path) -> int:
 
     top = ttk.Frame(root, padding=(10, 8))
     top.pack(fill="x")
-    ttk.Label(top, textvariable=status_var, wraplength=740).pack(anchor="w")
+    ttk.Label(top, textvariable=status_var, wraplength=760).pack(anchor="w")
     service_row = ttk.Frame(top)
     service_row.pack(fill="x", pady=(6, 0))
 
@@ -159,6 +281,20 @@ def run_gui(config_path: Path) -> int:
     ).pack(side="left", padx=12)
     refresh_status()
 
+    # --- 設定の対象（共通 / アプリごと） ---
+    target_box = ttk.LabelFrame(root, text="設定するアプリ", padding=(10, 6))
+    target_box.pack(fill="x", padx=10, pady=(0, 4))
+    target_row = ttk.Frame(target_box)
+    target_row.pack(fill="x")
+    target_cb = ttk.Combobox(target_row, state="readonly", width=40)
+    target_cb.pack(side="left")
+    add_btn = ttk.Button(target_row, text="アプリを追加…")
+    add_btn.pack(side="left", padx=6)
+    del_btn = ttk.Button(target_row, text="このアプリの設定を削除")
+    del_btn.pack(side="left")
+    target_note = tk.StringVar()
+    ttk.Label(target_box, textvariable=target_note, wraplength=760, foreground="#555").pack(anchor="w", pady=(4, 0))
+
     # --- スクロールできる本体 ---
     outer = ttk.Frame(root)
     outer.pack(fill="both", expand=True)
@@ -174,71 +310,82 @@ def run_gui(config_path: Path) -> int:
     canvas.bind_all("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))  # Linux
     canvas.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
 
-    def combo(parent, value: Optional[str], width: int = 52) -> ttk.Combobox:
-        cb = ttk.Combobox(parent, values=choices, width=width)
-        cb.set(action_to_display(value, presets))
-        return cb
+    def combo(parent, width: int = 56) -> ttk.Combobox:
+        return ttk.Combobox(parent, values=choices, width=width)
+
+    def fill_combo(cb: ttk.Combobox, value: Optional[str], common_value: Optional[str], app_mode: bool) -> None:
+        """アプリの設定では、先頭に「共通の設定を使う（共通での動作）」を置く。"""
+        if app_mode:
+            inherit = inherit_display(common_value, presets)
+            cb.configure(values=[inherit] + choices)
+            cb.set(inherit if value is None else action_to_display(value, presets))
+        else:
+            cb.configure(values=choices)
+            cb.set(action_to_display(value, presets))
+
+    def set_enabled(widget, enabled: bool) -> None:
+        for child in widget.winfo_children():
+            try:
+                child.state(["!disabled"] if enabled else ["disabled"])
+            except (AttributeError, tk.TclError):
+                pass
+            set_enabled(child, enabled)
 
     # --- ボタン ---
-    buttons_cfg = data.get("buttons", {})
     btn_frame = ttk.LabelFrame(body, text="ボタンの割り当て（一覧から選ぶか、ctrl+shift+t のように入力）", padding=8)
     btn_frame.pack(fill="x", pady=(0, 10))
     button_widgets: Dict[str, Dict[str, ttk.Combobox]] = {}
-
-    def lookup_button(name: str):
-        for k, v in buttons_cfg.items():
-            cid = cid_from_name(k)
-            if k == name or (cid is not None and cid_key(cid) == name):
-                return v
-        return None
 
     row = 0
     for name, gesture_capable in button_names(data, devices):
         cid = cid_from_name(name)
         label = cid_label(cid) if cid is not None else name
-        value = lookup_button(name)
         widgets: Dict[str, ttk.Combobox] = {}
         ttk.Label(btn_frame, text=label, font=("", 10, "bold")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 2))
         row += 1
         keys = ["click"] + (list(GESTURE_DIRECTIONS) if gesture_capable else [])
         for key in keys:
-            if isinstance(value, dict):
-                current = value.get(key)
-            else:
-                current = value if key == "click" else None
             text = DIRECTION_LABELS[key] if gesture_capable else "動作"
             if gesture_capable and key != "click":
                 text = f"押しながら{text}"
             ttk.Label(btn_frame, text=text).grid(row=row, column=0, sticky="e", padx=(16, 6))
-            cb = combo(btn_frame, current)
+            cb = combo(btn_frame)
             cb.grid(row=row, column=1, sticky="w", pady=1)
             widgets[key] = cb
             row += 1
         button_widgets[name] = widgets
 
     # --- サムホイール ---
-    tw = data.get("thumbwheel", {})
     tw_frame = ttk.LabelFrame(body, text="サムホイール（親指のホイール）", padding=8)
     tw_frame.pack(fill="x", pady=(0, 10))
-    tw_mode = tk.StringVar(value=str(tw.get("mode", "native")))
-    ttk.Radiobutton(tw_frame, text="横スクロール（標準）", variable=tw_mode, value="native").grid(row=0, column=0, sticky="w")
-    ttk.Radiobutton(tw_frame, text="下の動作を実行", variable=tw_mode, value="actions").grid(row=0, column=1, sticky="w")
-    tw_invert = tk.BooleanVar(value=bool(tw.get("invert", False)))
-    ttk.Checkbutton(tw_frame, text="向きを反転", variable=tw_invert).grid(row=1, column=0, sticky="w")
+    tw_mode = tk.StringVar(value="native")
+    mode_row = ttk.Frame(tw_frame)
+    mode_row.grid(row=0, column=0, columnspan=2, sticky="w")
+    tw_inherit_radio = ttk.Radiobutton(mode_row, variable=tw_mode, value="inherit")
+    tw_mode_radios = []
+    for value, text in THUMBWHEEL_MODES.items():
+        radio = ttk.Radiobutton(mode_row, text=text, variable=tw_mode, value=value)
+        radio.pack(side="left", padx=(0, 12))
+        tw_mode_radios.append(radio)
+    tw_invert = tk.BooleanVar(value=False)
+    tw_invert_check = ttk.Checkbutton(tw_frame, text="向きを反転（全アプリ共通）", variable=tw_invert)
+    tw_invert_check.grid(row=1, column=0, columnspan=2, sticky="w")
     ttk.Label(tw_frame, text="上（奥）へ回す").grid(row=2, column=0, sticky="e", padx=6)
-    tw_up = combo(tw_frame, tw.get("up", "prev_tab"))
+    tw_up = combo(tw_frame)
     tw_up.grid(row=2, column=1, sticky="w")
     ttk.Label(tw_frame, text="下（手前）へ回す").grid(row=3, column=0, sticky="e", padx=6)
-    tw_down = combo(tw_frame, tw.get("down", "next_tab"))
+    tw_down = combo(tw_frame)
     tw_down.grid(row=3, column=1, sticky="w")
-    ttk.Label(tw_frame, text="1 回あたりの回転量（0 = 自動）").grid(row=4, column=0, sticky="e", padx=6)
-    tw_step = tk.IntVar(value=int(tw.get("step", 0)))
-    ttk.Spinbox(tw_frame, from_=0, to=500, textvariable=tw_step, width=8).grid(row=4, column=1, sticky="w")
+    tw_step_label = ttk.Label(tw_frame, text="1 回あたりの回転量（0 = 自動）")
+    tw_step_label.grid(row=4, column=0, sticky="e", padx=6)
+    tw_step = tk.IntVar(value=0)
+    tw_step_box = ttk.Spinbox(tw_frame, from_=0, to=500, textvariable=tw_step, width=8)
+    tw_step_box.grid(row=4, column=1, sticky="w")
 
-    # --- ホイール ---
+    # --- ホイール（全アプリ共通） ---
     ss = data.get("smartshift", {})
     wheel = data.get("wheel", {})
-    wh_frame = ttk.LabelFrame(body, text="スクロールホイール", padding=8)
+    wh_frame = ttk.LabelFrame(body, text="スクロールホイール（全アプリ共通）", padding=8)
     wh_frame.pack(fill="x", pady=(0, 10))
     ss_labels = {
         "keep": "変更しない",
@@ -269,8 +416,8 @@ def run_gui(config_path: Path) -> int:
     wh_invert = tri_combo(2, "スクロール方向を反転", wheel.get("invert"))
     wh_smooth = tri_combo(3, "なめらかスクロール", wheel.get("smooth"))
 
-    # --- ポインター / ジェスチャー ---
-    misc = ttk.LabelFrame(body, text="ポインターとジェスチャー", padding=8)
+    # --- ポインター / ジェスチャー（全アプリ共通） ---
+    misc = ttk.LabelFrame(body, text="ポインターとジェスチャー（全アプリ共通）", padding=8)
     misc.pack(fill="x", pady=(0, 10))
     ttk.Label(misc, text="ポインターの速さ DPI（0 = 変更しない）").grid(row=0, column=0, sticky="e", padx=6)
     dpi = tk.IntVar(value=int(data.get("pointer", {}).get("dpi", 0)))
@@ -279,51 +426,206 @@ def run_gui(config_path: Path) -> int:
     threshold = tk.IntVar(value=int(data.get("general", {}).get("gesture_threshold", 50)))
     ttk.Spinbox(misc, from_=5, to=500, increment=5, textvariable=threshold, width=8).grid(row=1, column=1, sticky="w")
 
-    # --- 保存 ---
-    def collect() -> Dict[str, Any]:
-        new: Dict[str, Any] = {}
-        new["general"] = {"gesture_threshold": int(threshold.get())}
-        buttons: Dict[str, Any] = {}
-        for name, widgets in button_widgets.items():
-            values = {k: display_to_action(cb.get()) for k, cb in widgets.items()}
-            if len(values) == 1:
-                buttons[name] = values["click"]
-            else:
-                buttons[name] = values
-        # 画面にないボタン（手で書いた設定）はそのまま残す
-        for k, v in buttons_cfg.items():
-            cid = cid_from_name(k)
-            name = cid_key(cid) if cid is not None else k
-            if name not in buttons:
-                buttons[k] = v
-        new["buttons"] = buttons
-        new["thumbwheel"] = {
-            "mode": tw_mode.get(),
-            "invert": bool(tw_invert.get()),
-            "up": display_to_action(tw_up.get()),
-            "down": display_to_action(tw_down.get()),
-            "step": int(tw_step.get()),
-        }
-        new["smartshift"] = {"mode": display_to_action(ss_mode.get()), "sensitivity": int(ss_sens.get())}
-        if "torque" in ss:
-            new["smartshift"]["torque"] = ss["torque"]
-        wheel_new: Dict[str, Any] = {}
-        for key, cb in (("invert", wh_invert), ("smooth", wh_smooth)):
-            v = display_to_action(cb.get())
-            if v != "keep":
-                wheel_new[key] = v == "true"
-        new["wheel"] = wheel_new
-        new["pointer"] = {"dpi": int(dpi.get())}
-        if "device" in data:
-            new["device"] = data["device"]
-        return new
+    # --- 対象の切り替え ---
+    current: Dict[str, Optional[str]] = {"target": None}  # None = すべてのアプリ（共通）
 
+    def load_target(target: Optional[str]) -> None:
+        """data の値を画面に出す。"""
+        app_mode = target is not None
+        common_buttons = data.get("buttons", {})
+        app = data.get("app", {}).get(target, {}) if app_mode else {}
+        app_buttons = app.get("buttons", {})
+        for name, widgets in button_widgets.items():
+            for key, cb in widgets.items():
+                common_value = button_value(common_buttons, name, key)
+                value = button_value(app_buttons, name, key) if app_mode else common_value
+                fill_combo(cb, value, common_value, app_mode)
+
+        tw_common = data.get("thumbwheel", {})
+        tw_invert.set(bool(tw_common.get("invert", False)))
+        if app_mode:
+            tw_app = app.get("thumbwheel", {})
+            common_mode = str(tw_common.get("mode", "native"))
+            tw_inherit_radio.configure(text=f"共通の設定を使う（{THUMBWHEEL_MODES.get(common_mode, common_mode)}）")
+            tw_inherit_radio.pack(side="left", padx=(0, 12), before=tw_mode_radios[0])
+            tw_mode.set(str(tw_app.get("mode", "inherit")))
+            fill_combo(tw_up, tw_app.get("up"), tw_common.get("up"), True)
+            fill_combo(tw_down, tw_app.get("down"), tw_common.get("down"), True)
+            tw_step.set(int(tw_app.get("step", tw_common.get("step", 0))))
+        else:
+            tw_inherit_radio.pack_forget()
+            tw_mode.set(str(tw_common.get("mode", "native")))
+            fill_combo(tw_up, tw_common.get("up", "prev_tab"), None, False)
+            fill_combo(tw_down, tw_common.get("down", "next_tab"), None, False)
+            tw_step.set(int(tw_common.get("step", 0)))
+
+        # 全アプリ共通の項目は、アプリの設定では変えられない
+        for widget in (tw_invert_check, tw_step_label, tw_step_box):
+            widget.state(["disabled"] if app_mode else ["!disabled"])
+        set_enabled(wh_frame, not app_mode)
+        set_enabled(misc, not app_mode)
+
+        if app_mode:
+            target_note.set(
+                f"「{target}」を使っているときの割り当てです。「共通の設定を使う」のままのボタンには、"
+                "共通の割り当てが使われます。スクロールホイールなど全アプリ共通の項目は"
+                f"「{COMMON_LABEL}」で変更してください。"
+            )
+        else:
+            apps = app_targets(data)
+            extra = f"（アプリ別の設定あり: {', '.join(apps)}）" if apps else ""
+            target_note.set(
+                "どのアプリでも使う割り当てです。アプリごとに変えたいときは「アプリを追加…」を押してください。" + extra
+            )
+        del_btn.state(["!disabled"] if app_mode else ["disabled"])
+        current["target"] = target
+
+    def store_target() -> None:
+        """画面の値を data に書き戻す（対象を切り替える前と保存する前）。"""
+        target = current["target"]
+        screen = {
+            name: {key: display_to_action(cb.get()) for key, cb in widgets.items()}
+            for name, widgets in button_widgets.items()
+        }
+        up, down = display_to_action(tw_up.get()), display_to_action(tw_down.get())
+        if target is None:
+            for values in screen.values():
+                for key, value in values.items():
+                    values[key] = value or "native"
+            data["buttons"] = merge_buttons(data.get("buttons", {}), screen)
+            data["thumbwheel"] = merge_table(
+                data.get("thumbwheel", {}),
+                {
+                    "mode": tw_mode.get() if tw_mode.get() in THUMBWHEEL_MODES else "native",
+                    "invert": bool(tw_invert.get()),
+                    "up": up or "native",
+                    "down": down or "native",
+                    "step": int(tw_step.get()),
+                },
+            )
+            data["smartshift"] = merge_table(
+                data.get("smartshift", {}),
+                {"mode": display_to_action(ss_mode.get()), "sensitivity": int(ss_sens.get())},
+            )
+            wheel_screen: Dict[str, Any] = {}
+            for key, cb in (("invert", wh_invert), ("smooth", wh_smooth)):
+                v = display_to_action(cb.get())
+                wheel_screen[key] = None if v == "keep" else v == "true"
+            data["wheel"] = merge_table(data.get("wheel", {}), wheel_screen)
+            data["pointer"] = merge_table(data.get("pointer", {}), {"dpi": int(dpi.get())})
+            data["general"] = merge_table(data.get("general", {}), {"gesture_threshold": int(threshold.get())})
+        else:
+            app = data.setdefault("app", {}).setdefault(target, {})
+            buttons = merge_buttons(app.get("buttons", {}), screen)
+            thumb = merge_table(
+                app.get("thumbwheel", {}),
+                {"mode": tw_mode.get() if tw_mode.get() in THUMBWHEEL_MODES else None, "up": up, "down": down},
+            )
+            for key, table in (("buttons", buttons), ("thumbwheel", thumb)):
+                if table:
+                    app[key] = table
+                else:
+                    app.pop(key, None)
+
+    def refresh_targets(select: Optional[str]) -> None:
+        apps = app_targets(data)
+        target_cb.configure(values=[COMMON_LABEL] + apps)
+        target_cb.set(select if select in apps else COMMON_LABEL)
+
+    def on_target_selected(_event=None) -> None:
+        chosen = target_cb.get()
+        target = None if chosen == COMMON_LABEL else chosen
+        if target == current["target"]:
+            return
+        try:
+            store_target()
+        except (ValueError, tk.TclError) as e:
+            messagebox.showerror("入力を確認してください", str(e))
+            refresh_targets(current["target"])
+            return
+        load_target(target)
+
+    target_cb.bind("<<ComboboxSelected>>", on_target_selected)
+
+    def add_app() -> None:
+        status = read_status_data() or {}
+        recent = [n for n in status.get("recent_apps", []) if isinstance(n, str)]
+
+        def candidates() -> List[str]:
+            from .foreground import list_running_apps
+
+            return app_candidates(recent, list_running_apps(), _own_process_names())
+
+        dlg = tk.Toplevel(root)
+        dlg.title("アプリを追加")
+        dlg.transient(root)
+        frame = ttk.Frame(dlg, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text=(
+                "割り当てを変えたいアプリを一覧から選ぶか、名前を入力してください。\n"
+                "Windows では実行ファイル名（例: EXCEL.EXE、chrome.exe）、Mac ではアプリ名（例: Microsoft Excel）です。\n"
+                "一覧にないときは、そのアプリを開いてから「一覧を更新」を押してください。"
+            ),
+            justify="left",
+        ).pack(anchor="w")
+        name_cb = ttk.Combobox(frame, values=candidates(), width=48)
+        name_cb.pack(anchor="w", pady=8)
+        name_cb.focus_set()
+        row_ = ttk.Frame(frame)
+        row_.pack(fill="x")
+
+        def ok() -> None:
+            name = name_cb.get().strip()
+            if not name:
+                return
+            existing = next((a for a in app_targets(data) if app_name_matches(a, name)), None)
+            try:
+                store_target()
+            except (ValueError, tk.TclError) as e:
+                messagebox.showerror("入力を確認してください", str(e), parent=dlg)
+                return
+            if existing is None:
+                data.setdefault("app", {})[name] = {}
+                existing = name
+            dlg.destroy()
+            refresh_targets(existing)
+            load_target(existing)
+
+        ttk.Button(row_, text="キャンセル", command=dlg.destroy).pack(side="right")
+        ttk.Button(row_, text="追加", command=ok).pack(side="right", padx=6)
+        ttk.Button(row_, text="一覧を更新", command=lambda: name_cb.configure(values=candidates())).pack(side="left")
+        name_cb.bind("<Return>", lambda e: ok())
+        dlg.wait_visibility()
+        dlg.grab_set()
+
+    def delete_app() -> None:
+        target = current["target"]
+        if target is None:
+            return
+        if not messagebox.askyesno(
+            "アプリの設定を削除",
+            f"「{target}」用の割り当てを削除して、共通の割り当てを使うようにしますか？\n（「保存して反映」を押すと確定します）",
+        ):
+            return
+        data.get("app", {}).pop(target, None)
+        current["target"] = None  # 削除した対象の画面の値は書き戻さない
+        refresh_targets(None)
+        load_target(None)
+
+    add_btn.configure(command=add_app)
+    del_btn.configure(command=delete_app)
+    refresh_targets(None)
+    load_target(None)
+
+    # --- 保存 ---
     def save() -> None:
         try:
-            new = collect()
-            text = dump_toml(new, HEADER)
+            store_target()
+            text = dump_toml(cleaned_for_save(data), HEADER)
             parse_config_text(text)  # 書式の確認
-        except (ConfigError, ValueError, tk.TclError) as e:
+        except (ConfigError, ValueError, TypeError, tk.TclError) as e:
             messagebox.showerror("保存できません", str(e))
             return
         if config_path.exists():
@@ -343,7 +645,7 @@ def run_gui(config_path: Path) -> int:
     bottom = ttk.Frame(root, padding=(10, 6, 10, 10))
     bottom.pack(fill="x", side="bottom", before=outer)
     saved_var = tk.StringVar(value=f"設定ファイル: {config_path}")
-    ttk.Label(bottom, textvariable=saved_var, wraplength=740, foreground="#555").pack(anchor="w", pady=(0, 6))
+    ttk.Label(bottom, textvariable=saved_var, wraplength=760, foreground="#555").pack(anchor="w", pady=(0, 6))
     actions_row = ttk.Frame(bottom)
     actions_row.pack(fill="x")
     ttk.Button(actions_row, text="閉じる", command=root.destroy).pack(side="right")

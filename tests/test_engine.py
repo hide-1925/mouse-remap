@@ -177,11 +177,14 @@ class ButtonTest(unittest.TestCase):
                 self.eng.step(0)
                 self.assertEqual(self.out.take(), expected)
 
-    def test_native_buttons_are_ignored(self):
+    def test_native_button_events_fall_back_to_native_behaviour(self):
+        # 標準の動作のボタンは横取りしていないので、通常は通知が来ない
+        self.assertNotIn(0x0056, self.eng.channels[1].devices[2].diverted)
+        # 切り替えが間に合わずに通知が来た場合は、本来のボタン操作を代わりに送る
         self.ch.buttons(2, 0x0056)
         self.ch.buttons(2)
         self.eng.step(0)
-        self.assertEqual(self.out.take(), [])
+        self.assertEqual(self.out.take(), [("mdown", "forward"), ("mup", "forward")])
 
     def test_thumbwheel_actions(self):
         self.ch.thumbwheel(2, -6, status=1)
@@ -396,3 +399,170 @@ class RunLoopTest(unittest.TestCase):
         self.assertFalse(t.is_alive())
         self.assertEqual(mouse.reporting[0x00C3], 0)  # 終了時に元に戻した
         self.assertEqual(len(eng.channels), 0)
+
+
+APP_CONFIG = """
+[buttons]
+back = "ctrl+c"
+forward = "native"
+shift = "native"
+
+[buttons.gesture]
+click = "task_view"
+up = "task_view"
+down = "show_desktop"
+
+[thumbwheel]
+mode = "native"
+up = "prev_tab"
+down = "next_tab"
+step = 10
+
+[app."EXCEL.EXE".buttons]
+back = "undo"
+forward = "redo"
+shift = "copy"
+
+[app."EXCEL.EXE".buttons.gesture]
+up = "paste"
+
+[app."chrome.exe".thumbwheel]
+mode = "actions"
+
+[app."notepad.exe".buttons]
+back = "native"
+"""
+
+
+def make_app(app=None, provider=None):
+    mouse = FakeMouse()
+    clock = FakeClock()
+    out = RecordingOutput()
+    eng = Engine(parse_config_text(APP_CONFIG, mac=False), out, clock=clock)
+    eng.current_app = app
+    eng.app_provider = provider
+    ch = FakeChannel(True, {1: mouse})
+    eng.add_channel(ch, True, "Bolt")
+    eng.step(0)
+    return eng, ch, mouse, out
+
+
+def reporting_writes(mouse):
+    """setCidReporting（関数 3）の書き込み回数。"""
+    idx = mouse.index_of(0x1B04)
+    return sum(1 for r in mouse.requests if r[2] == idx and r[3] >> 4 == 3)
+
+
+class PerAppTest(unittest.TestCase):
+    def test_setup_uses_current_app(self):
+        eng, ch, mouse, out = make_app("excel.exe")
+        self.assertEqual(mouse.reporting[0x0056], 0x01)  # Excel では forward も横取り
+        self.assertEqual(mouse.reporting[0x00C4], 0x01)
+        ch.buttons(1, 0x0053)
+        ch.buttons(1)
+        eng.step(0)
+        self.assertEqual(out.take(), [("down", "ctrl"), ("down", "char:z"), ("up", "char:z"), ("up", "ctrl")])
+
+    def test_switching_apps_changes_diversion(self):
+        eng, ch, mouse, out = make_app("explorer.exe")
+        self.assertEqual(mouse.reporting[0x0056], 0x00)
+        self.assertEqual(mouse.thumbwheel[0], 0)
+        eng.events.put(("app", "EXCEL.EXE"))
+        eng.step(0)
+        self.assertEqual(mouse.reporting[0x0056], 0x01)
+        self.assertEqual(mouse.reporting[0x00C4], 0x01)
+        eng.events.put(("app", "chrome.exe"))
+        eng.step(0)
+        self.assertEqual(mouse.reporting[0x0056], 0x00)  # 共通の設定（native）に戻る
+        self.assertEqual(mouse.reporting[0x00C4], 0x00)
+        self.assertEqual(mouse.thumbwheel[0], 1)  # Chrome ではサムホイールを横取り
+        ch.thumbwheel(1, -12, status=1)
+        eng.step(0)
+        self.assertEqual(
+            out.take(),
+            [("down", "ctrl"), ("down", "shift"), ("down", "tab"), ("up", "tab"), ("up", "shift"), ("up", "ctrl")],
+        )
+        eng.events.put(("app", "notepad.exe"))
+        eng.step(0)
+        self.assertEqual(mouse.thumbwheel[0], 0)
+        self.assertEqual(mouse.reporting[0x0053], 0x00)  # メモ帳では戻るボタンは標準の動作
+        self.assertEqual(mouse.reporting[0x00C3], 0x11)  # 書いていないジェスチャーは共通の設定
+
+    def test_apps_without_settings_cause_no_writes(self):
+        eng, ch, mouse, out = make_app("explorer.exe")
+        before = reporting_writes(mouse)
+        for app in ("Teams.exe", "OUTLOOK.EXE", "explorer.exe"):
+            eng.events.put(("app", app))
+            eng.step(0)
+        self.assertEqual(reporting_writes(mouse), before)
+
+    def test_unspecified_buttons_and_directions_inherit_common(self):
+        eng, ch, mouse, out = make_app("EXCEL.EXE")
+        cases = [
+            ((0, -60), [("down", "ctrl"), ("down", "char:v"), ("up", "char:v"), ("up", "ctrl")]),  # Excel の up
+            ((0, 60), [("down", "cmd"), ("down", "char:d"), ("up", "char:d"), ("up", "cmd")]),  # 共通の down
+            ((0, 0), [("down", "cmd"), ("down", "tab"), ("up", "tab"), ("up", "cmd")]),  # 共通の click
+        ]
+        for (dx, dy), expected in cases:
+            with self.subTest(dx=dx, dy=dy):
+                ch.buttons(1, 0x00C3)
+                if dx or dy:
+                    ch.raw_xy(1, dx, dy)
+                ch.buttons(1)
+                eng.step(0)
+                self.assertEqual(out.take(), expected)
+
+    def test_app_checked_at_press_time(self):
+        current = ["explorer.exe"]
+        eng, ch, mouse, out = make_app("explorer.exe", provider=lambda: current[0])
+        current[0] = "EXCEL.EXE"  # 切り替え直後（監視スレッドが気づく前）に押した
+        ch.buttons(1, 0x0053)
+        eng.step(0)
+        self.assertEqual(out.take(), [("down", "ctrl"), ("down", "char:z")])
+        # 押している間は横取りの設定を変えない
+        self.assertEqual(mouse.reporting[0x0056], 0x00)
+        ch.buttons(1)
+        eng.step(0)
+        self.assertEqual(out.take(), [("up", "char:z"), ("up", "ctrl")])
+        self.assertEqual(mouse.reporting[0x0056], 0x01)  # 離したあとで切り替えた
+
+    def test_gesture_keeps_binding_from_press_time(self):
+        eng, ch, mouse, out = make_app("EXCEL.EXE")
+        ch.buttons(1, 0x00C3)
+        eng.events.put(("app", "chrome.exe"))  # ジェスチャー中に前面のアプリが変わった
+        eng.step(0)
+        ch.raw_xy(1, 0, -60)
+        ch.buttons(1)
+        eng.step(0)
+        self.assertEqual(out.take(), [("down", "ctrl"), ("down", "char:v"), ("up", "char:v"), ("up", "ctrl")])
+        self.assertEqual(mouse.thumbwheel[0], 1)
+
+    def test_native_shift_button_toggles_ratchet_as_fallback(self):
+        current = ["EXCEL.EXE"]
+        eng, ch, mouse, out = make_app("EXCEL.EXE", provider=lambda: current[0])
+        mouse.smartshift = [2, 10, 50]
+        current[0] = "chrome.exe"  # Chrome ではモードシフトボタンは標準の動作
+        ch.buttons(1, 0x00C4)
+        ch.buttons(1)
+        eng.step(0)
+        self.assertEqual(out.take(), [])
+        self.assertEqual(mouse.smartshift[0], 1)  # フリースピンに切り替えた
+        self.assertEqual(mouse.reporting[0x00C4], 0x00)
+
+    def test_status_reports_current_app(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as d:
+            eng, ch, mouse, out = make_app("excel.exe")
+            eng.status_path = Path(d) / "status.json"
+            eng.events.put(("app", "chrome.exe"))
+            eng.step(0)
+            status = json.loads(eng.status_path.read_text("utf-8"))
+            self.assertEqual(status["app"], "chrome.exe")
+            self.assertEqual(status["app_settings"], "chrome.exe")
+            eng.events.put(("app", "excel.exe"))
+            eng.step(0)
+            status = json.loads(eng.status_path.read_text("utf-8"))
+            self.assertEqual(status["recent_apps"][:2], ["excel.exe", "chrome.exe"])

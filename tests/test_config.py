@@ -11,7 +11,16 @@ from mouse_remap.config import (
     load_config,
     parse_config_text,
 )
-from mouse_remap.gui import action_to_display, button_names, display_to_action
+from mouse_remap.gui import (
+    action_to_display,
+    app_candidates,
+    button_names,
+    button_value,
+    display_to_action,
+    inherit_display,
+    merge_buttons,
+    merge_table,
+)
 
 
 class ActionTest(unittest.TestCase):
@@ -120,6 +129,99 @@ class ConfigTest(unittest.TestCase):
         parse_config_text(text, mac=False)
 
 
+class AppConfigTest(unittest.TestCase):
+    TEXT = """
+[buttons]
+back = "copy"
+smartshift = "middle_click"
+
+[buttons.gesture]
+click = "task_view"
+up = "task_view"
+down = "show_desktop"
+
+[thumbwheel]
+mode = "native"
+up = "prev_tab"
+down = "next_tab"
+
+[app."EXCEL.EXE".buttons]
+forward = "redo"
+shift = "native"
+
+[app."EXCEL.EXE".buttons.gesture]
+up = "paste"
+down = "native"
+
+[app."Google Chrome".thumbwheel]
+mode = "actions"
+
+[device."MX Master 4".buttons]
+back = "undo"
+
+[device."MX Master 4".app."EXCEL.EXE".buttons]
+middle = "zoom_in"
+"""
+
+    def setUp(self):
+        self.cfg = parse_config_text(self.TEXT, mac=False)
+
+    def test_app_inherits_per_button_and_direction(self):
+        p = self.cfg.profile_for("MX Master 3S", "EXCEL.EXE")
+        self.assertEqual(p.buttons[0x0053].click.keys, ["ctrl", "char:c"])  # 共通のまま
+        self.assertEqual(p.buttons[0x0056].click.keys, ["ctrl", "char:y"])  # Excel 用
+        self.assertIs(p.buttons[0x00C4].click, NATIVE)  # 別名（smartshift）で書いた共通設定を上書き
+        g = p.buttons[0x00C3]
+        self.assertEqual(g.click.text, "task_view")
+        self.assertEqual(g.gestures["up"].text, "paste")
+        self.assertNotIn("down", g.gestures)  # native で明示的に消した
+
+    def test_app_name_matching(self):
+        for name in ("EXCEL.EXE", "excel.exe", "Excel"):
+            self.assertEqual(self.cfg.matching_app("MX Master 3S", name), "EXCEL.EXE")
+        self.assertIsNone(self.cfg.matching_app("MX Master 3S", "excelsior.exe"))
+        self.assertIsNone(self.cfg.matching_app("MX Master 3S", None))
+        self.assertTrue(self.cfg.profile_for("x", "google chrome").thumbwheel.divert)
+        self.assertFalse(self.cfg.profile_for("x", "notepad.exe").thumbwheel.divert)
+
+    def test_device_and_app_combine(self):
+        p = self.cfg.profile_for("MX Master 4", "EXCEL.EXE")
+        self.assertEqual(p.buttons[0x0053].click.text, "undo")  # マウスの上書き
+        self.assertEqual(p.buttons[0x0056].click.text, "redo")  # 共通のアプリ設定
+        self.assertEqual(p.buttons[0x0052].click.text, "zoom_in")  # マウス用のアプリ設定
+        self.assertNotIn(0x0052, self.cfg.profile_for("MX Master 3S", "EXCEL.EXE").buttons)
+        self.assertEqual(self.cfg.app_names(), ["EXCEL.EXE", "Google Chrome"])
+
+    def test_profiles_are_cached_per_matching_app(self):
+        a = self.cfg.profile_for("MX Master 3S", "notepad.exe")
+        b = self.cfg.profile_for("MX Master 3S", "Teams.exe")
+        self.assertIs(a, b)
+        self.assertIs(self.cfg.profile_for("MX Master 3S", "excel"), self.cfg.profile_for("MX Master 3S", "EXCEL.EXE"))
+
+    def test_app_errors(self):
+        cases = {
+            '[app."x".smartshift]\nmode = "ratchet"\n': "app.x.smartshift",
+            '[app."x".thumbwheel]\ninvert = true\n': "app.x.thumbwheel.invert",
+            '[app."x".buttons]\nback = "ctrl+zzz"\n': "buttons.back",
+            '[app]\nx = "copy"\n': "app.x",
+            '[device."MX".app."y".pointer]\ndpi = 800\n': "device.MX.app.y.pointer",
+        }
+        for text, where in cases.items():
+            with self.subTest(text=text):
+                with self.assertRaises(ConfigError) as ctx:
+                    parse_config_text(text, mac=False)
+                self.assertIn(where, str(ctx.exception))
+
+    def test_dump_round_trip_with_apps(self):
+        try:
+            import tomllib
+        except ImportError:  # pragma: no cover
+            import tomli as tomllib
+        data = tomllib.loads(self.TEXT)
+        text = dump_toml(data)
+        self.assertEqual(tomllib.loads(text), data)
+
+
 class GuiHelpersTest(unittest.TestCase):
     def test_display_round_trip(self):
         presets = dict(actions.preset_choices(mac=False))
@@ -146,6 +248,52 @@ class GuiHelpersTest(unittest.TestCase):
         self.assertTrue(names["gesture"])
         self.assertIn("shift", names)
         self.assertTrue(names["0x0123"])
+
+    def test_button_names_include_app_only_buttons(self):
+        data = {"app": {"EXCEL.EXE": {"buttons": {"0x01A0": "copy"}}}}
+        self.assertIn("haptic", dict(button_names(data, [])))
+
+    def test_inherit_display_means_unset(self):
+        presets = dict(actions.preset_choices(mac=False))
+        shown = inherit_display("copy", presets)
+        self.assertIn("copy — コピー", shown)
+        self.assertIsNone(display_to_action(shown))
+
+    def test_button_value_reads_aliases_and_strings(self):
+        table = {"smartshift": "copy", "gesture": {"click": "paste", "up": "undo"}}
+        self.assertEqual(button_value(table, "shift", "click"), "copy")
+        self.assertIsNone(button_value(table, "shift", "up"))
+        self.assertEqual(button_value(table, "gesture", "up"), "undo")
+        self.assertIsNone(button_value(table, "gesture", "down"))
+        self.assertIsNone(button_value(table, "back", "click"))
+
+    def test_merge_buttons_drops_inherited_and_keeps_hand_written(self):
+        old = {"smartshift": "copy", "0x0123": "paste", "back": "undo"}
+        screen = {
+            "shift": {"click": None},
+            "back": {"click": "redo"},
+            "gesture": {"click": None, "up": "copy", "down": None, "left": None, "right": None},
+            "forward": {"click": None},
+        }
+        self.assertEqual(merge_buttons(old, screen), {"back": "redo", "gesture": {"up": "copy"}, "0x0123": "paste"})
+
+    def test_merge_table(self):
+        self.assertEqual(
+            merge_table({"mode": "actions", "step": 30}, {"mode": None, "up": "copy"}),
+            {"up": "copy", "step": 30},
+        )
+
+    def test_app_candidates(self):
+        self.assertEqual(
+            app_candidates(["EXCEL.EXE", "python.exe"], ["excel", "chrome.exe", "mouse-remap.exe"], ["python.exe"]),
+            ["EXCEL.EXE", "chrome.exe"],
+        )
+
+    def test_gui_style_app_table_round_trips(self):
+        data = {"buttons": {"back": "copy"}, "app": {"電卓": {"buttons": {"back": "undo"}}, "Microsoft Excel": {}}}
+        cfg = parse_config_text(dump_toml(data))
+        self.assertEqual(cfg.app_names(), ["電卓", "Microsoft Excel"])
+        self.assertEqual(cfg.profile_for("MX Master 3", "電卓").buttons[0x0053].click.text, "undo")
 
 
 if __name__ == "__main__":

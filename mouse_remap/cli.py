@@ -95,6 +95,11 @@ def cmd_run(args) -> int:
         return 2
     log.info("設定ファイル: %s", args.config)
     engine.stop_requested = service.consume_stop_request
+    from .foreground import get_foreground_app
+
+    engine.app_provider = get_foreground_app
+    if engine.config.app_names():
+        log.info("アプリごとの設定: %s", ", ".join(engine.config.app_names()))
     signal.signal(signal.SIGINT, lambda *_: engine.stop())
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, lambda *_: engine.stop())
@@ -226,11 +231,13 @@ def open_in_editor(path: Path) -> None:
 
 def cmd_check(args) -> int:
     try:
-        load_config(args.config)
+        cfg = load_config(args.config)
     except ConfigError as e:
         print(f"エラー: {e}")
         return 2
     print("設定ファイルに問題はありません。")
+    if cfg.app_names():
+        print("アプリごとの設定: " + ", ".join(cfg.app_names()))
     return 0
 
 
