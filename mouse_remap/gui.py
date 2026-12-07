@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import actions, service
+from .gui_macro import build_macro_tab, rename_macro_refs
+from .keyrecord import ask_keystroke, recording, split_spec
 from .config import (
     GESTURE_DIRECTIONS,
     ConfigError,
@@ -54,7 +56,18 @@ def action_to_display(value: Optional[str], presets: Dict[str, str]) -> str:
     key = str(value).strip().lower()
     if key in presets:
         return f"{key}{SEP}{presets[key]}"
+    if key.startswith("macro:"):
+        return f"{str(value).strip()}{SEP}マクロ"
     return str(value)
+
+
+def action_choices(presets: Dict[str, str], data: Dict[str, Any]) -> List[str]:
+    """動作の一覧（プリセット + マクロ）。"""
+    result = [f"{n}{SEP}{label}" for n, label in presets.items()]
+    macros = data.get("macros", {})
+    if isinstance(macros, dict):
+        result += [action_to_display(f"macro:{name}", presets) for name in macros]
+    return result
 
 
 def inherit_display(common_value: Optional[str], presets: Dict[str, str]) -> str:
@@ -186,8 +199,9 @@ def button_names(config_data: Dict[str, Any], devices: List[Dict[str, Any]]) -> 
 
 def cleaned_for_save(data: Dict[str, Any]) -> Dict[str, Any]:
     result = dict(data)
-    if not result.get("app"):
-        result.pop("app", None)
+    for key in ("app", "macros"):
+        if not result.get(key):
+            result.pop(key, None)
     return result
 
 
@@ -213,12 +227,15 @@ def run_gui(config_path: Path) -> int:
         load_error = None
 
     presets = {name: label for name, label in actions.preset_choices()}
-    choices = [f"{n}{SEP}{label}" for n, label in presets.items()]
+    choices = action_choices(presets, data)
     devices, running = read_status()
 
     root = tk.Tk()
     root.title("mouse-remap 設定")
-    root.geometry("800x780")
+    root.geometry("860x800")
+    if actions.IS_MAC:
+        # キーの記録中に Cmd+Q を押しても終了しないようにする
+        root.createcommand("::tk::mac::Quit", lambda: None if recording["active"] else root.destroy())
     style = ttk.Style(root)
     try:
         style.theme_use("vista" if "vista" in style.theme_names() else style.theme_use())
@@ -247,7 +264,7 @@ def run_gui(config_path: Path) -> int:
 
     top = ttk.Frame(root, padding=(10, 8))
     top.pack(fill="x")
-    ttk.Label(top, textvariable=status_var, wraplength=760).pack(anchor="w")
+    ttk.Label(top, textvariable=status_var, wraplength=820).pack(anchor="w")
     service_row = ttk.Frame(top)
     service_row.pack(fill="x", pady=(6, 0))
 
@@ -281,9 +298,17 @@ def run_gui(config_path: Path) -> int:
     ).pack(side="left", padx=12)
     refresh_status()
 
+    # --- タブ（ボタンの割り当て / マクロ） ---
+    notebook = ttk.Notebook(root)
+    notebook.pack(fill="both", expand=True, padx=6)
+    buttons_tab = ttk.Frame(notebook, padding=(4, 6, 4, 0))
+    macro_tab = ttk.Frame(notebook)
+    notebook.add(buttons_tab, text="ボタンの割り当て")
+    notebook.add(macro_tab, text="マクロ")
+
     # --- 設定の対象（共通 / アプリごと） ---
-    target_box = ttk.LabelFrame(root, text="設定するアプリ", padding=(10, 6))
-    target_box.pack(fill="x", padx=10, pady=(0, 4))
+    target_box = ttk.LabelFrame(buttons_tab, text="設定するアプリ", padding=(10, 6))
+    target_box.pack(fill="x", padx=4, pady=(0, 4))
     target_row = ttk.Frame(target_box)
     target_row.pack(fill="x")
     target_cb = ttk.Combobox(target_row, state="readonly", width=40)
@@ -293,10 +318,10 @@ def run_gui(config_path: Path) -> int:
     del_btn = ttk.Button(target_row, text="このアプリの設定を削除")
     del_btn.pack(side="left")
     target_note = tk.StringVar()
-    ttk.Label(target_box, textvariable=target_note, wraplength=760, foreground="#555").pack(anchor="w", pady=(4, 0))
+    ttk.Label(target_box, textvariable=target_note, wraplength=800, foreground="#555").pack(anchor="w", pady=(4, 0))
 
     # --- スクロールできる本体 ---
-    outer = ttk.Frame(root)
+    outer = ttk.Frame(buttons_tab)
     outer.pack(fill="both", expand=True)
     canvas = tk.Canvas(outer, highlightthickness=0)
     scrollbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
@@ -306,12 +331,28 @@ def run_gui(config_path: Path) -> int:
     canvas.configure(yscrollcommand=scrollbar.set)
     canvas.pack(side="left", fill="both", expand=True)
     scrollbar.pack(side="right", fill="y")
-    canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units"))
-    canvas.bind_all("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))  # Linux
-    canvas.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
 
-    def combo(parent, width: int = 56) -> ttk.Combobox:
+    def scroll_body(units: int) -> None:
+        if notebook.select() == str(buttons_tab):  # マクロのタブではスクロールしない
+            canvas.yview_scroll(units, "units")
+
+    canvas.bind_all("<MouseWheel>", lambda e: scroll_body(int(-e.delta / 120) or (-1 if e.delta > 0 else 1)))
+    canvas.bind_all("<Button-4>", lambda e: scroll_body(-1))  # Linux
+    canvas.bind_all("<Button-5>", lambda e: scroll_body(1))
+
+    def combo(parent, width: int = 50) -> ttk.Combobox:
         return ttk.Combobox(parent, values=choices, width=width)
+
+    def record_into(cb: ttk.Combobox) -> None:
+        """「キー登録…」: キーを押して、その組み合わせを割り当てる。"""
+        current = display_to_action(cb.get())
+        initial = current if current and split_spec(current)[1] else None
+        spec = ask_keystroke(root, initial, mac=actions.IS_MAC)
+        if spec:
+            cb.set(action_to_display(spec, presets))
+
+    def record_button(parent, cb: ttk.Combobox) -> ttk.Button:
+        return ttk.Button(parent, text="キー登録…", command=lambda: record_into(cb))
 
     def fill_combo(cb: ttk.Combobox, value: Optional[str], common_value: Optional[str], app_mode: bool) -> None:
         """アプリの設定では、先頭に「共通の設定を使う（共通での動作）」を置く。"""
@@ -332,7 +373,9 @@ def run_gui(config_path: Path) -> int:
             set_enabled(child, enabled)
 
     # --- ボタン ---
-    btn_frame = ttk.LabelFrame(body, text="ボタンの割り当て（一覧から選ぶか、ctrl+shift+t のように入力）", padding=8)
+    btn_frame = ttk.LabelFrame(
+        body, text="ボタンの割り当て（一覧から選ぶか、「キー登録…」でキーを押して登録。ctrl+shift+t のように入力もできます）", padding=8
+    )
     btn_frame.pack(fill="x", pady=(0, 10))
     button_widgets: Dict[str, Dict[str, ttk.Combobox]] = {}
 
@@ -351,6 +394,7 @@ def run_gui(config_path: Path) -> int:
             ttk.Label(btn_frame, text=text).grid(row=row, column=0, sticky="e", padx=(16, 6))
             cb = combo(btn_frame)
             cb.grid(row=row, column=1, sticky="w", pady=1)
+            record_button(btn_frame, cb).grid(row=row, column=2, sticky="w", padx=(6, 0))
             widgets[key] = cb
             row += 1
         button_widgets[name] = widgets
@@ -373,9 +417,11 @@ def run_gui(config_path: Path) -> int:
     ttk.Label(tw_frame, text="上（奥）へ回す").grid(row=2, column=0, sticky="e", padx=6)
     tw_up = combo(tw_frame)
     tw_up.grid(row=2, column=1, sticky="w")
+    record_button(tw_frame, tw_up).grid(row=2, column=2, sticky="w", padx=(6, 0))
     ttk.Label(tw_frame, text="下（手前）へ回す").grid(row=3, column=0, sticky="e", padx=6)
     tw_down = combo(tw_frame)
     tw_down.grid(row=3, column=1, sticky="w")
+    record_button(tw_frame, tw_down).grid(row=3, column=2, sticky="w", padx=(6, 0))
     tw_step_label = ttk.Label(tw_frame, text="1 回あたりの回転量（0 = 自動）")
     tw_step_label.grid(row=4, column=0, sticky="e", padx=6)
     tw_step = tk.IntVar(value=0)
@@ -619,6 +665,22 @@ def run_gui(config_path: Path) -> int:
     refresh_targets(None)
     load_target(None)
 
+    # --- マクロ ---
+    def on_macros_changed(old: Optional[str], new: Optional[str]) -> None:
+        """マクロの追加・名前の変更・削除を、割り当ての一覧と各ボタンの設定に反映する。"""
+        try:
+            store_target()
+        except (ValueError, tk.TclError):
+            pass
+        if old is not None:
+            rename_macro_refs(data, old, new)
+        choices[:] = action_choices(presets, data)
+        load_target(current["target"])
+
+    if not isinstance(data.get("macros"), dict):
+        data["macros"] = {}
+    build_macro_tab(macro_tab, data, presets, lambda: list(choices), on_macros_changed, mac=actions.IS_MAC)
+
     # --- 保存 ---
     def save() -> None:
         try:
@@ -643,9 +705,9 @@ def run_gui(config_path: Path) -> int:
         open_in_editor(config_path)
 
     bottom = ttk.Frame(root, padding=(10, 6, 10, 10))
-    bottom.pack(fill="x", side="bottom", before=outer)
+    bottom.pack(fill="x", side="bottom", before=notebook)
     saved_var = tk.StringVar(value=f"設定ファイル: {config_path}")
-    ttk.Label(bottom, textvariable=saved_var, wraplength=760, foreground="#555").pack(anchor="w", pady=(0, 6))
+    ttk.Label(bottom, textvariable=saved_var, wraplength=820, foreground="#555").pack(anchor="w", pady=(0, 6))
     actions_row = ttk.Frame(bottom)
     actions_row.pack(fill="x")
     ttk.Button(actions_row, text="閉じる", command=root.destroy).pack(side="right")

@@ -401,6 +401,54 @@ class RunLoopTest(unittest.TestCase):
         self.assertEqual(len(eng.channels), 0)
 
 
+MACRO_CONFIG = """
+[macros]
+"署名" = ["text:お疲れさまです", "enter", "wait:150", "save"]
+
+[buttons]
+back = "macro:署名"
+"""
+
+
+class MacroTest(unittest.TestCase):
+    def test_macro_runs_once_per_press_in_order(self):
+        eng, ch, mouse, out, clock = make(MACRO_CONFIG)
+        self.assertEqual(mouse.reporting[0x0053], 0x01)  # マクロを割り当てたボタンは横取り
+        ch.buttons(2, 0x0053)
+        eng.step(0)
+        self.assertEqual(
+            out.take(),
+            [
+                ("type", "お疲れさまです"),
+                ("sleep", 20),
+                ("down", "enter"),
+                ("up", "enter"),
+                ("sleep", 20),
+                ("sleep", 150),
+                ("down", "ctrl"),
+                ("down", "char:s"),
+                ("up", "char:s"),
+                ("up", "ctrl"),
+            ],
+        )
+        ch.buttons(2)
+        eng.step(0)
+        self.assertEqual(out.take(), [])  # 離しても何もしない（押しっぱなしにならない）
+
+    def test_failed_step_stops_macro(self):
+        from mouse_remap.actions import parse_macro_steps
+
+        class Broken(RecordingOutput):
+            def key_down(self, key):
+                raise ValueError("このOSでは使えないキーです")
+
+        out = Broken()
+        with self.assertLogs("mouse_remap.actions", "WARNING") as logs:
+            parse_macro_steps("x", ["text:a", "ctrl+c", "text:b"], mac=False).trigger(out)
+        self.assertEqual(out.take(), [("type", "a"), ("sleep", 20)])
+        self.assertIn("2 番目", logs.output[0])
+
+
 APP_CONFIG = """
 [buttons]
 back = "ctrl+c"

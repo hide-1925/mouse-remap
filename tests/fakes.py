@@ -218,6 +218,9 @@ class RecordingOutput(Output):
     def run(self, command):
         self.log.append(("run", command))
 
+    def sleep(self, seconds):
+        self.log.append(("sleep", round(seconds * 1000)))
+
     def take(self):
         out, self.log = self.log, []
         return out

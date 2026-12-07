@@ -222,6 +222,47 @@ middle = "zoom_in"
         self.assertEqual(tomllib.loads(text), data)
 
 
+class MacroConfigTest(unittest.TestCase):
+    def test_macro_used_by_common_app_and_thumbwheel(self):
+        cfg = parse_config_text(
+            """
+[macros]
+"署名" = ["text:お疲れさまです", "wait:100", "enter"]
+[app."EXCEL.EXE".buttons]
+forward = "macro:署名"
+[thumbwheel]
+mode = "actions"
+up = "macro:署名"
+""",
+            mac=False,
+        )
+        p = cfg.profile_for("MX Master 3", "excel.exe")
+        self.assertEqual([s.text for s in p.buttons[0x0056].click.steps], ["text:お疲れさまです", "wait:100", "enter"])
+        self.assertEqual(p.thumbwheel.up.text, "macro:署名")
+
+    def test_macro_errors(self):
+        cases = {
+            '[buttons]\nback = "macro:nope"': "nope",
+            '[macros]\nx = ["macro:x"]': "別のマクロ",
+            "[macros]\nx = []": "空",
+            '[macros]\nx = "ctrl+c"': "一覧",
+            '[macros]\nx = ["ctrl+c", "wait:abc"]': "2 番目",
+            '[macros]\nx = ["wait:999999"]': "ミリ秒",
+            '[buttons]\nback = "wait:100"': "マクロの中だけ",
+            '[buttons]\nback = ["ctrl+c", "ctrl+v"]': "[macros]",
+        }
+        for text, message in cases.items():
+            with self.subTest(text=text):
+                with self.assertRaises(ConfigError) as cm:
+                    parse_config_text(text, mac=False)
+                self.assertIn(message, str(cm.exception))
+
+    def test_macros_round_trip_through_dump(self):
+        data = {"macros": {"短い": ["text:a", "enter"], "長い": ["ctrl+c", "wait:100", "alt+tab", "wait:300", "ctrl+v"]}}
+        cfg = parse_config_text(dump_toml(data), mac=False)
+        self.assertEqual(cfg.data["macros"], data["macros"])
+
+
 class GuiHelpersTest(unittest.TestCase):
     def test_display_round_trip(self):
         presets = dict(actions.preset_choices(mac=False))

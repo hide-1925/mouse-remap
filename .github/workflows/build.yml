@@ -75,6 +75,36 @@ jobs:
               print("running:", fg._windows_running_apps())
           print("public:", fg.get_foreground_app(), fg.list_running_apps())
           PY
+      - name: Key recorder sees real key presses (informational)
+        if: runner.os != 'Linux'
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import threading, time, tkinter as tk
+          from pynput.keyboard import Controller, Key
+          from mouse_remap.keyrecord import KeyCapture, bind_capture
+          got = []
+          root = tk.Tk()
+          root.attributes("-topmost", True)
+          box = tk.Label(root, text="capture", takefocus=1, width=30, height=3)
+          box.pack()
+          bind_capture(box, KeyCapture(lambda spec, t: got.append(spec)))
+          def send():
+              time.sleep(1.5)
+              kb = Controller()
+              with kb.pressed(Key.ctrl, Key.shift):
+                  kb.press("t"); kb.release("t")
+              time.sleep(0.3)
+              kb.press(Key.f5); kb.release(Key.f5)
+          def start():
+              root.lift(); root.focus_force(); box.focus_force()
+              threading.Thread(target=send, daemon=True).start()
+          root.after(500, start)
+          root.after(5000, root.destroy)
+          root.mainloop()
+          print("recorded:", got)
+          assert got == ["ctrl+shift+t", "f5"], got
+          PY
       - name: Start / stop / autostart
         if: runner.os != 'Linux'
         run: |
