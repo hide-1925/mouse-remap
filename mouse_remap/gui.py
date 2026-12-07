@@ -18,7 +18,10 @@ from . import actions, service
 from .gui_macro import build_macro_tab, rename_macro_refs
 from .keyrecord import ask_keystroke, recording, split_spec
 from .config import (
+    DIAGONAL_DIRECTIONS,
     GESTURE_DIRECTIONS,
+    GESTURES_SWITCH,
+    MAIN_DIRECTIONS,
     ConfigError,
     app_name_matches,
     config_dir,
@@ -39,7 +42,11 @@ except ImportError:  # pragma: no cover
 
 SEP = " — "
 DEFAULT_BUTTONS = ["gesture", "back", "forward", "middle", "shift"]
-DIRECTION_LABELS = {"click": "クリック", "up": "上へ", "down": "下へ", "left": "左へ", "right": "右へ"}
+DIRECTION_LABELS = {
+    "click": "クリック", "up": "上へ", "down": "下へ", "left": "左へ", "right": "右へ",
+    "up_left": "左上へ", "up_right": "右上へ", "down_left": "左下へ", "down_right": "右下へ",
+}
+GESTURES_OFF_LABEL = "このボタンではジェスチャーを使わない（押したままドラッグする。CAD など）"
 COMMON_LABEL = "すべてのアプリ（共通）"
 INHERIT_PREFIX = "↩ 共通の設定を使う"
 THUMBWHEEL_MODES = {"native": "横スクロール（標準）", "actions": "下の動作を実行"}
@@ -96,6 +103,31 @@ def display_to_action(text: str) -> Optional[str]:
     if SEP in text:
         return text.split(SEP, 1)[0].strip()
     return text or "native"
+
+
+def gestures_off(table: Dict[str, Any], name: str) -> Optional[bool]:
+    """そのボタンの「ジェスチャーを使わない」。書かれていなければ None。"""
+    value = find_button(table, name)
+    if isinstance(value, dict) and isinstance(value.get(GESTURES_SWITCH), bool):
+        return value[GESTURES_SWITCH] is False
+    return None
+
+
+def gestures_switch_value(off: bool, common_off: bool, app_mode: bool) -> Optional[bool]:
+    """「ジェスチャーを使わない」のチェックを、設定ファイルの gestures の値に。書かなくてよければ None。"""
+    if not app_mode:
+        return False if off else None
+    if off == common_off:
+        return None  # 共通の設定と同じ
+    return not off
+
+
+def threshold_hint(threshold: int, dpi: int) -> str:
+    """ジェスチャーの移動量が、だいたい何 mm か（DPI によって変わる）。"""
+    known = dpi > 0
+    mm = threshold / (dpi if known else 1000) * 25.4
+    where = f"DPI {dpi}" if known else "DPI 1000 のとき"
+    return f"約 {mm:.1f} mm（{where}）。大きいほど、誤ってジェスチャーになりにくい"
 
 
 def canonical_button(name: str) -> str:
@@ -542,6 +574,26 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
     btn_frame.pack(fill="x", pady=(0, 10))
     button_widgets: Dict[str, Dict[str, ttk.Combobox]] = {}
 
+    gesture_off_vars: Dict[str, tk.BooleanVar] = {}  # 「ジェスチャーを使わない」
+    diagonal_vars: Dict[str, tk.BooleanVar] = {}  # 「斜めも割り当てる」（斜めの行を出す）
+    diagonal_rows: Dict[str, List[Any]] = {}
+    direction_rows: Dict[str, List[Any]] = {}
+
+    def update_gesture_rows(name: str) -> None:
+        """斜めの行の表示と、ジェスチャーを使わないときに向きの行を無効にする。"""
+        off = gesture_off_vars[name].get()
+        show_diagonal = diagonal_vars[name].get()
+        for widget in diagonal_rows[name]:
+            if show_diagonal:
+                widget.grid()
+            else:
+                widget.grid_remove()
+        for widget in direction_rows[name]:
+            try:
+                widget.state(["disabled"] if off else ["!disabled"])
+            except tk.TclError:
+                pass
+
     row = 0
     for name, gesture_capable in button_names(data, devices):
         cid = cid_from_name(name)
@@ -549,16 +601,39 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
         widgets: Dict[str, ttk.Combobox] = {}
         ttk.Label(btn_frame, text=label, font=("", 10, "bold")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 2))
         row += 1
-        keys = ["click"] + (list(GESTURE_DIRECTIONS) if gesture_capable else [])
-        for key in keys:
+        keys = ["click"] + (list(MAIN_DIRECTIONS) if gesture_capable else [])
+        if gesture_capable:
+            direction_rows[name], diagonal_rows[name] = [], []
+        for key in keys + (list(DIAGONAL_DIRECTIONS) if gesture_capable else []):
+            if key == DIAGONAL_DIRECTIONS[0]:
+                # 斜めの行の前に、ジェスチャーの切り替え
+                switches = ttk.Frame(btn_frame)
+                switches.grid(row=row, column=1, columnspan=2, sticky="w", pady=(0, 2))
+                off_var, diag_var = tk.BooleanVar(value=False), tk.BooleanVar(value=False)
+                gesture_off_vars[name], diagonal_vars[name] = off_var, diag_var
+                diag_check = ttk.Checkbutton(
+                    switches, text="斜めも割り当てる", variable=diag_var, command=lambda n=name: update_gesture_rows(n)
+                )
+                diag_check.pack(side="left")
+                direction_rows[name].append(diag_check)
+                ttk.Checkbutton(
+                    switches, text=GESTURES_OFF_LABEL, variable=off_var, command=lambda n=name: update_gesture_rows(n)
+                ).pack(side="left", padx=(12, 0))
+                row += 1
             text = DIRECTION_LABELS[key] if gesture_capable else "動作"
             if gesture_capable and key != "click":
                 text = f"押しながら{text}"
-            ttk.Label(btn_frame, text=text).grid(row=row, column=0, sticky="e", padx=(16, 6))
+            row_label = ttk.Label(btn_frame, text=text)
+            row_label.grid(row=row, column=0, sticky="e", padx=(16, 6))
             cb = combo(btn_frame)
             cb.grid(row=row, column=1, sticky="w", pady=1)
-            record_button(btn_frame, cb).grid(row=row, column=2, sticky="w", padx=(6, 0))
+            rec = record_button(btn_frame, cb)
+            rec.grid(row=row, column=2, sticky="w", padx=(6, 0))
             widgets[key] = cb
+            if key in GESTURE_DIRECTIONS:
+                direction_rows[name] += [row_label, cb, rec]
+            if key in DIAGONAL_DIRECTIONS:
+                diagonal_rows[name] += [row_label, cb, rec]
             row += 1
         button_widgets[name] = widgets
 
@@ -631,9 +706,34 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
     ttk.Label(misc, text="ポインターの速さ DPI（0 = 変更しない）").grid(row=0, column=0, sticky="e", padx=6)
     dpi = tk.IntVar(value=int(data.get("pointer", {}).get("dpi", 0)))
     ttk.Spinbox(misc, from_=0, to=8000, increment=50, textvariable=dpi, width=8).grid(row=0, column=1, sticky="w")
-    ttk.Label(misc, text="ジェスチャーと判定する移動量（小さいほど敏感）").grid(row=1, column=0, sticky="e", padx=6)
-    threshold = tk.IntVar(value=int(data.get("general", {}).get("gesture_threshold", 50)))
-    ttk.Spinbox(misc, from_=5, to=500, increment=5, textvariable=threshold, width=8).grid(row=1, column=1, sticky="w")
+    ttk.Label(misc, text="ジェスチャーの感度（判定する移動量）").grid(row=1, column=0, sticky="e", padx=6)
+    general = data.get("general", {})
+    threshold = tk.IntVar(value=int(general.get("gesture_threshold", 50)))
+    sens_row = ttk.Frame(misc)
+    sens_row.grid(row=1, column=1, sticky="w")
+    ttk.Label(sens_row, text="敏感").pack(side="left")
+    ttk.Scale(sens_row, from_=10, to=300, variable=threshold, orient="horizontal", length=220,
+              command=lambda v: threshold.set(int(float(v)))).pack(side="left", padx=4)
+    ttk.Label(sens_row, text="鈍感").pack(side="left")
+    ttk.Spinbox(sens_row, from_=5, to=2000, increment=5, textvariable=threshold, width=6).pack(side="left", padx=(10, 0))
+    threshold_note = tk.StringVar()
+    ttk.Label(misc, textvariable=threshold_note, foreground="#555").grid(row=2, column=1, sticky="w")
+
+    def update_threshold_note(*_args) -> None:
+        try:
+            threshold_note.set(threshold_hint(int(threshold.get()), int(dpi.get())))
+        except (tk.TclError, ValueError):
+            pass
+
+    threshold.trace_add("write", update_threshold_note)
+    dpi.trace_add("write", update_threshold_note)
+    update_threshold_note()
+    show_gesture = tk.BooleanVar(value=general.get("show_gesture", True) is not False)
+    ttk.Checkbutton(
+        misc,
+        text="ジェスチャーで動かしている間、向き（上下左右・斜め）と動作を画面に表示する" + ("" if sys.platform.startswith("win") else "（Windows のみ）"),
+        variable=show_gesture,
+    ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
     # --- 対象の切り替え ---
     current: Dict[str, Optional[str]] = {"target": None}  # None = すべてのアプリ（共通）
@@ -649,6 +749,15 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
                 common_value = button_value(common_buttons, name, key)
                 value = button_value(app_buttons, name, key) if app_mode else common_value
                 fill_combo(cb, value, common_value, app_mode)
+            if name in gesture_off_vars:
+                common_off = bool(gestures_off(common_buttons, name))
+                app_off = gestures_off(app_buttons, name) if app_mode else None
+                gesture_off_vars[name].set(common_off if app_off is None else app_off)
+                tables = [common_buttons] + ([app_buttons] if app_mode else [])
+                diagonal_vars[name].set(
+                    any(button_value(t, name, k) not in (None, "native") for t in tables for k in DIAGONAL_DIRECTIONS)
+                )
+                update_gesture_rows(name)
 
         tw_common = data.get("thumbwheel", {})
         tw_invert.set(bool(tw_common.get("invert", False)))
@@ -700,7 +809,16 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
         if target is None:
             for values in screen.values():
                 for key, value in values.items():
-                    values[key] = value or "native"
+                    if key in DIAGONAL_DIRECTIONS and value in (None, "native"):
+                        values[key] = None  # 使っていない斜めは書かない
+                    else:
+                        values[key] = value or "native"
+        common_buttons = data.get("buttons", {})
+        for name, var in gesture_off_vars.items():
+            screen[name][GESTURES_SWITCH] = gestures_switch_value(
+                bool(var.get()), bool(gestures_off(common_buttons, name)), target is not None
+            )
+        if target is None:
             data["buttons"] = merge_buttons(data.get("buttons", {}), screen)
             data["thumbwheel"] = merge_table(
                 data.get("thumbwheel", {}),
@@ -722,7 +840,10 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
                 wheel_screen[key] = None if v == "keep" else v == "true"
             data["wheel"] = merge_table(data.get("wheel", {}), wheel_screen)
             data["pointer"] = merge_table(data.get("pointer", {}), {"dpi": int(dpi.get())})
-            data["general"] = merge_table(data.get("general", {}), {"gesture_threshold": int(threshold.get())})
+            data["general"] = merge_table(
+                data.get("general", {}),
+                {"gesture_threshold": int(threshold.get()), "show_gesture": bool(show_gesture.get())},
+            )
         else:
             app = data.setdefault("app", {}).setdefault(target, {})
             buttons = merge_buttons(app.get("buttons", {}), screen)
