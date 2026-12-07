@@ -220,6 +220,53 @@ jobs:
           from mouse_remap.config import config_dir
           print((config_dir() / "mouse-remap.log").read_text("utf-8"))
           PY
+      - name: Gesture display does not take focus
+        if: runner.os == 'Windows'
+        run: |
+          python -m pip install pillow
+          python - <<'PY'
+          import ctypes, subprocess, time
+          from PIL import Image, ImageGrab
+          from mouse_remap.gesture_display import WindowsGestureDisplay
+          from mouse_remap import engine
+
+          user32 = ctypes.WinDLL("user32")
+          user32.GetForegroundWindow.restype = ctypes.c_void_p
+          user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+          notepad = subprocess.Popen(["notepad.exe"])
+          time.sleep(3)
+          before = user32.GetForegroundWindow()
+          user32.SetCursorPos(700, 450)
+          display = WindowsGestureDisplay()
+          shots = []
+          for direction in ("up_right", "left"):
+              display.show(f"{engine.DIRECTION_ARROWS[direction]}  新しいタブ", False)
+              time.sleep(0.6)
+              assert display.is_visible(), "the display did not appear"
+              shots.append(ImageGrab.grab(bbox=(450, 300, 950, 480)))
+          now = user32.GetForegroundWindow()
+          print("foreground before:", before, "after:", now, "display:", display.hwnd)
+          assert now == before, "the display took the focus"
+          ex = user32.GetWindowLongW(display.hwnd, -20)
+          print("extended style:", hex(ex & 0xFFFFFFFF))
+          assert ex & 0x08000000 and ex & 0x20 and ex & 0x8, hex(ex)  # NOACTIVATE, TRANSPARENT, TOPMOST
+          display.show("×  キャンセル", True)
+          time.sleep(0.3)
+          shots.append(ImageGrab.grab(bbox=(450, 300, 950, 480)))
+          time.sleep(1.0)
+          assert not display.is_visible(), "the display did not hide after release"
+          sheet = Image.new("RGB", (500, 180 * len(shots)))
+          for i, shot in enumerate(shots):
+              sheet.paste(shot, (0, 180 * i))
+          sheet.save("gesture-display.png")
+          notepad.kill()
+          print("gesture display ok")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: gesture-display-screenshot
+          path: gesture-display.png
 
   build-windows:
     needs: test

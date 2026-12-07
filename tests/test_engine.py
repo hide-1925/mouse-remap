@@ -782,6 +782,167 @@ class PerAppTest(unittest.TestCase):
             self.assertEqual(status["recent_apps"][:2], ["excel.exe", "chrome.exe"])
 
 
+class RecordingDisplay:
+    def __init__(self):
+        self.shown = []
+
+    def show(self, text, final):
+        self.shown.append((text, final))
+
+    def hide(self):
+        self.shown.append(("hide", True))
+
+
+DIAGONAL_CONFIG = CONFIG.replace('right = "desktop_right"', 'right = "desktop_right"\nup_right = "new_tab"')
+
+
+class GestureDirectionTest(unittest.TestCase):
+    """斜めを含む 8 方向。斜めは割り当てたときだけ使い、なければ近い上下左右になる。"""
+
+    def test_direction_function(self):
+        everything = ["up", "down", "left", "right", "up_left", "up_right", "down_left", "down_right"]
+        cases = {
+            (60, 0): "right", (60, -60): "up_right", (0, -60): "up", (-60, -60): "up_left",
+            (-60, 0): "left", (-60, 60): "down_left", (0, 60): "down", (60, 60): "down_right",
+            (60, -20): "right", (20, -60): "up",  # 22.5 度より軸に近い
+        }
+        for (dx, dy), expected in cases.items():
+            with self.subTest(dx=dx, dy=dy):
+                self.assertEqual(engine_mod.gesture_direction(dx, dy, everything), expected)
+        # 斜めの割り当てがなければ、近い上下左右
+        self.assertEqual(engine_mod.gesture_direction(60, -50, ["up", "right"]), "right")
+        self.assertEqual(engine_mod.gesture_direction(50, -60, ["up", "right"]), "up")
+        self.assertEqual(engine_mod.gesture_direction(60, -55, ["up_right"]), "up_right")
+
+    def gesture(self, eng, ch, *moves):
+        ch.buttons(2, 0x00C3)
+        for dx, dy in moves:
+            ch.raw_xy(2, dx, dy)
+        eng.step(0)
+
+    def test_diagonal_action(self):
+        eng, ch, mouse, out, clock = make(DIAGONAL_CONFIG)
+        self.gesture(eng, ch, (40, -40), (20, -20))
+        self.assertEqual(out.take(), [])  # 離すまでは何もしない
+        ch.buttons(2)
+        eng.step(0)
+        self.assertEqual(out.take(), [("down", "ctrl"), ("down", "char:t"), ("up", "char:t"), ("up", "ctrl")])
+
+    def test_unassigned_diagonal_uses_nearest_direction(self):
+        eng, ch, mouse, out, clock = make(DIAGONAL_CONFIG)
+        self.gesture(eng, ch, (-60, -50))  # 左上には割り当てがない → 左
+        ch.buttons(2)
+        eng.step(0)
+        self.assertEqual([e for e in out.take() if e[0] == "down"], [("down", "ctrl"), ("down", "cmd"), ("down", "left")])
+
+    def test_moving_back_cancels(self):
+        eng, ch, mouse, out, clock = make()
+        self.gesture(eng, ch, (80, 0), (-78, 2))
+        ch.buttons(2)
+        eng.step(0)
+        self.assertEqual(out.take(), [])  # ジェスチャーもクリックもしない
+
+    def test_display_shows_direction_and_command(self):
+        eng, ch, mouse, out, clock = make(DIAGONAL_CONFIG)
+        display = RecordingDisplay()
+        eng.gesture_display = display
+        self.gesture(eng, ch, (10, 0))  # しきい値未満は出さない
+        self.assertEqual(display.shown, [])
+        self.gesture(eng, ch, (50, 0), (5, 0), (50, -50))
+        ch.buttons(2)
+        eng.step(0)
+        self.assertEqual(
+            display.shown,
+            [("→  右のデスクトップへ", False), ("↗  新しいタブ", False), ("↗  新しいタブ", True)],
+        )
+
+    def test_display_cancel_and_unassigned(self):
+        eng, ch, mouse, out, clock = make(CONFIG.replace('left = "desktop_left"\n', ""))
+        display = RecordingDisplay()
+        eng.gesture_display = display
+        self.gesture(eng, ch, (-60, 0))
+        self.gesture(eng, ch, (55, 0))
+        ch.buttons(2)
+        eng.step(0)
+        self.assertEqual(display.shown, [("←  割り当てなし", False), ("×  キャンセル", False), ("×  キャンセル", True)])
+
+    def test_display_can_be_turned_off(self):
+        eng, ch, mouse, out, clock = make(CONFIG.replace("gesture_threshold = 50", "gesture_threshold = 50\nshow_gesture = false"))
+        display = RecordingDisplay()
+        eng.gesture_display = display
+        self.gesture(eng, ch, (0, -80))
+        ch.buttons(2)
+        eng.step(0)
+        self.assertEqual(display.shown, [])
+        self.assertEqual(out.take(), [("down", "cmd"), ("down", "tab"), ("up", "tab"), ("up", "cmd")])
+
+    def test_threshold_is_the_common_setting(self):
+        eng, ch, mouse, out, clock = make(CONFIG.replace("gesture_threshold = 50", "gesture_threshold = 200"))
+        self.gesture(eng, ch, (0, -150))  # 200 未満なのでクリック
+        ch.buttons(2)
+        eng.step(0)
+        self.assertEqual(out.take(), [("down", "cmd"), ("down", "tab"), ("up", "tab"), ("up", "cmd")])
+        self.gesture(eng, ch, (0, 210))
+        ch.buttons(2)
+        eng.step(0)
+        self.assertEqual(out.take(), [("down", "cmd"), ("down", "char:d"), ("up", "char:d"), ("up", "cmd")])
+
+
+CAD_CONFIG = """
+[buttons.middle]
+click = "native"
+up = "copy"
+down = "paste"
+
+[app."cad.exe".buttons.middle]
+gestures = false
+"""
+
+
+class GesturesOffTest(unittest.TestCase):
+    """CAD などで、ホイールを押したままドラッグできるように、アプリごとにジェスチャーを切れる。"""
+
+    def make(self, app):
+        mouse = FakeMouse()
+        out = RecordingOutput()
+        eng = Engine(parse_config_text(CAD_CONFIG, mac=False), out, clock=FakeClock())
+        eng.current_app = app
+        ch = FakeChannel(True, {1: mouse})
+        eng.add_channel(ch, True, "Bolt")
+        eng.step(0)
+        return eng, ch, mouse, out
+
+    def test_cad_app_drags_with_middle_button(self):
+        eng, ch, mouse, out = self.make("CAD.EXE")
+        # 横取りはするが、ポインターの動き（raw XY）は横取りしない → カーソルが動く
+        self.assertEqual(mouse.reporting[0x0052], 0x01)
+        ch.buttons(1, 0x0052)
+        eng.step(0)
+        self.assertEqual(out.take(), [("mdown", "middle")])  # 押している間、ホイールボタンを押したまま
+        ch.raw_xy(1, 300, 0)
+        ch.buttons(1)
+        eng.step(0)
+        self.assertEqual(out.take(), [("mup", "middle")])
+
+    def test_other_apps_keep_gestures(self):
+        eng, ch, mouse, out = self.make("chrome.exe")
+        self.assertEqual(mouse.reporting[0x0052], 0x11)  # raw XY も横取り
+        ch.buttons(1, 0x0052)
+        ch.raw_xy(1, 0, -80)
+        ch.buttons(1)
+        eng.step(0)
+        self.assertEqual(out.take(), [("down", "ctrl"), ("down", "char:c"), ("up", "char:c"), ("up", "ctrl")])
+
+    def test_switching_into_cad_rewrites_raw_xy(self):
+        eng, ch, mouse, out = self.make("chrome.exe")
+        eng.set_app("cad.exe")
+        eng.step(0)
+        self.assertEqual(mouse.reporting[0x0052], 0x01)
+        eng.set_app("chrome.exe")
+        eng.step(0)
+        self.assertEqual(mouse.reporting[0x0052], 0x11)
+
+
 class PressLogTest(unittest.TestCase):
     """押したボタンで何をしたかがログに残る（「反応しない」ときに、届いていたかを見るため）。"""
 

@@ -20,8 +20,11 @@ else:  # pragma: no cover
     import tomli as tomllib
 
 APP_NAME = "mouse-remap"
-GESTURE_DIRECTIONS = ("up", "down", "left", "right")
-BUTTON_KEYS = ("click",) + GESTURE_DIRECTIONS
+MAIN_DIRECTIONS = ("up", "down", "left", "right")
+DIAGONAL_DIRECTIONS = ("up_left", "up_right", "down_left", "down_right")
+GESTURE_DIRECTIONS = MAIN_DIRECTIONS + DIAGONAL_DIRECTIONS
+GESTURES_SWITCH = "gestures"  # false にすると、そのボタンではジェスチャーを使わない（押したままドラッグできる）
+BUTTON_KEYS = ("click",) + GESTURE_DIRECTIONS + (GESTURES_SWITCH,)
 
 
 class ConfigError(Exception):
@@ -88,6 +91,7 @@ class Profile:
     wheel_smooth: Optional[bool] = None
     dpi: int = 0  # 0 = 変更しない
     gesture_threshold: int = 50
+    show_gesture: bool = True  # ジェスチャーの向きと動作を画面に出す（Windows）
 
 
 def _parse_action(value: Any, where: str, mac: bool, macros: Optional[Dict[str, Any]] = None):
@@ -125,11 +129,16 @@ def _parse_button(name: str, value: Any, mac: bool, macros: Optional[Dict[str, A
         for key, spec in value.items():
             if key not in BUTTON_KEYS:
                 raise ConfigError(f"buttons.{name}.{key}: 使えるのは {', '.join(BUTTON_KEYS)} です")
+            if key == GESTURES_SWITCH:
+                continue
             action = _parse_action(spec, f"buttons.{name}.{key}", mac, macros)
             if key == "click":
                 binding.click = action
             elif action is not NATIVE:
                 binding.gestures[key] = action
+        if _bool_or_none(value, GESTURES_SWITCH, f"buttons.{name}") is False:
+            # ジェスチャーを切る（CAD などで、押したままマウスを動かしてドラッグするため）
+            binding.gestures.clear()
         # ジェスチャーを使うボタンは必ず横取りする。クリックが native なら、動かさずに離したときに
         # マウス本来のクリック（戻る・進む・ホイール押し込みなど）を代わりに送る
     else:
@@ -162,6 +171,8 @@ def build_profile(data: Dict[str, Any], mac: Optional[bool] = None) -> Profile:
 
     general = data.get("general", {})
     profile.gesture_threshold = _int(general, "gesture_threshold", 50, "general", 5, 2000)
+    show = _bool_or_none(general, "show_gesture", "general")
+    profile.show_gesture = True if show is None else show
     macros = parse_macros(data.get("macros", {}), mac)
 
     for name, value in data.get("buttons", {}).items():
@@ -449,8 +460,10 @@ def default_config_text(mac: bool) -> str:
 #   "macro:名前"    下の [macros] に書いたマクロ（複数の動作を順番に実行）
 
 [general]
-# ジェスチャーと判定するまでの移動量（小さいほど敏感）
+# ジェスチャーと判定するまでの移動量（小さいほど敏感。DPI 1000 なら 40 で約 1 mm）
 gesture_threshold = 50
+# ジェスチャーを認識したら、向き（上下左右・斜め）と動作を画面に表示する（Windows）
+show_gesture = true
 
 [buttons]
 back = "native"       # 戻るボタン
@@ -459,6 +472,8 @@ middle = "native"     # ホイール押し込み
 shift = "native"      # ホイール後ろのボタン（native のままならラチェット/フリースピン切替）
 
 # ジェスチャーボタン（親指の付け根）: 押してマウスを動かした方向で動作が変わる
+# 斜め（up_left / up_right / down_left / down_right）も割り当てられます。割り当てのない斜めは、近い上下左右になります
+# gestures = false にすると、そのボタンではジェスチャーを使いません（CAD などで、押したままドラッグするとき）
 [buttons.gesture]
 click = "task_view"
 up = "task_view"
