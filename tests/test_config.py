@@ -14,6 +14,10 @@ from mouse_remap.config import (
     parse_config_text,
 )
 from mouse_remap.gui import (
+    gestures_off,
+    gestures_switch_value,
+    current_dpi,
+    gesture_distance_mm,
     action_to_display,
     app_candidates,
     button_names,
@@ -361,6 +365,72 @@ class GuiHelpersTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GestureConfigTest(unittest.TestCase):
+    def test_diagonals_and_display_setting(self):
+        config = parse_config_text(
+            '[general]\nshow_gesture = false\n[buttons.gesture]\nup_right = "new_tab"\ndown_left = "close_tab"\n', mac=False
+        )
+        profile = config.profile_for("MX Master 3S")
+        self.assertFalse(profile.show_gesture)
+        self.assertEqual(sorted(profile.buttons[0x00C3].gestures), ["down_left", "up_right"])
+        self.assertTrue(parse_config_text("", mac=False).profile_for("x").show_gesture)
+
+    def test_gestures_off_per_app(self):
+        config = parse_config_text(
+            '[buttons.middle]\nup = "copy"\n[app."acad.exe".buttons.middle]\ngestures = false\n', mac=False
+        )
+        self.assertTrue(config.profile_for("MX", "chrome.exe").buttons[0x0052].has_gestures)
+        middle = config.profile_for("MX", "acad.exe").buttons[0x0052]
+        self.assertFalse(middle.has_gestures)
+        self.assertFalse(middle.diverted)  # クリックも標準のままなら、横取りもしない
+
+    def test_gestures_switch_must_be_true_or_false(self):
+        with self.assertRaises(ConfigError):
+            parse_config_text('[buttons.middle]\ngestures = "off"\n', mac=False)
+
+    def test_unknown_direction_lists_diagonals(self):
+        with self.assertRaises(ConfigError) as ctx:
+            parse_config_text('[buttons.gesture]\nupright = "copy"\n', mac=False)
+        self.assertIn("up_right", str(ctx.exception))
+
+    def test_gui_switch_values(self):
+        self.assertIsNone(gestures_off({"middle": "native"}, "middle"))
+        self.assertTrue(gestures_off({"middle": {"gestures": False}}, "middle"))
+        self.assertFalse(gestures_off({"middle": {"gestures": True}}, "middle"))
+        # 共通の設定
+        self.assertFalse(gestures_switch_value(True, False, app_mode=False))
+        self.assertIsNone(gestures_switch_value(False, False, app_mode=False))
+        # アプリの設定: 共通と同じなら書かない
+        self.assertIsNone(gestures_switch_value(True, True, app_mode=True))
+        self.assertFalse(gestures_switch_value(True, False, app_mode=True))
+        self.assertTrue(gestures_switch_value(False, True, app_mode=True))
+
+    def test_gesture_distance(self):
+        profile = parse_config_text("[general]\ngesture_distance = 2.5\n", mac=False).profile_for("x")
+        self.assertEqual(profile.gesture_distance, 2.5)
+        self.assertIsNone(parse_config_text("", mac=False).profile_for("x").gesture_distance)
+        self.assertEqual(parse_config_text(default_config_text(False), mac=False).profile_for("x").gesture_distance, 1.5)
+        for bad in ("0", "50", '"2mm"', "true"):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                parse_config_text(f"[general]\ngesture_distance = {bad}\n", mac=False)
+
+    def test_gui_distance_from_old_setting(self):
+        self.assertEqual(gesture_distance_mm({"gesture_distance": 2}, 4000), 2.0)
+        self.assertEqual(gesture_distance_mm({"gesture_threshold": 50}, 1000), 1.3)  # 古い形式は DPI で直す
+        self.assertEqual(gesture_distance_mm({"gesture_threshold": 160}, 4000), 1.0)
+        self.assertEqual(gesture_distance_mm({}, 0), 1.3)
+        self.assertEqual(current_dpi([{"dpi": None}, {"dpi": 1600}], 800), 1600)
+        self.assertEqual(current_dpi([], 800), 800)
+        self.assertEqual(current_dpi([], 0), 1000)
+
+    def test_button_names_see_diagonals(self):
+        self.assertTrue(dict(button_names({"buttons": {"0x0123": {"down_left": "copy"}}}, []))["0x0123"])
+
+    def test_merge_buttons_writes_gestures_switch(self):
+        screen = {"middle": {"click": None, "up": None, "gestures": False}}
+        self.assertEqual(merge_buttons({}, screen), {"middle": {"gestures": False}})
 
 
 class ExportImportTest(unittest.TestCase):

@@ -220,6 +220,57 @@ jobs:
           from mouse_remap.config import config_dir
           print((config_dir() / "mouse-remap.log").read_text("utf-8"))
           PY
+      - name: Gesture display does not take focus
+        if: runner.os == 'Windows'
+        run: |
+          python -m pip install pillow
+          python - <<'PY'
+          import ctypes, subprocess, time
+          from PIL import Image, ImageGrab
+          from mouse_remap.gesture_display import WindowsGestureDisplay
+          from mouse_remap import engine
+
+          user32 = ctypes.WinDLL("user32")
+          user32.GetForegroundWindow.restype = ctypes.c_void_p
+          user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+          notepad = subprocess.Popen(["notepad.exe"])
+          time.sleep(3)
+          before = user32.GetForegroundWindow()
+          user32.SetCursorPos(700, 450)
+          display = WindowsGestureDisplay()
+          shots = []
+          for direction in ("up_right", "left"):
+              display.show(f"{engine.DIRECTION_ARROWS[direction]}  新しいタブ", False)
+              time.sleep(0.6)
+              assert display.is_visible(), "the display did not appear"
+              shots.append(ImageGrab.grab(bbox=(450, 300, 950, 480)))
+          now = user32.GetForegroundWindow()
+          print("foreground before:", before, "after:", now, "display:", display.hwnd)
+          assert now == before, "the display took the focus"
+          ex = user32.GetWindowLongW(display.hwnd, -20)
+          print("extended style:", hex(ex & 0xFFFFFFFF))
+          assert ex & 0x08000000 and ex & 0x20 and ex & 0x8, hex(ex)  # NOACTIVATE, TRANSPARENT, TOPMOST
+          display.show("×  キャンセル", True)
+          time.sleep(0.3)
+          shots.append(ImageGrab.grab(bbox=(450, 300, 950, 480)))
+          time.sleep(1.0)
+          assert not display.is_visible(), "the display did not hide after release"
+          sheet = Image.new("RGB", (500, 180 * len(shots)))
+          for i, shot in enumerate(shots):
+              sheet.paste(shot, (0, 180 * i))
+          sheet.save("gesture-display.png")
+          import base64
+          data = base64.b64encode(open("gesture-display.png", "rb").read()).decode()
+          for i in range(0, len(data), 2000):
+              print("IMG:" + data[i:i + 2000])  # 画像をログからも取り出せるように
+          notepad.kill()
+          print("gesture display ok")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: gesture-display-screenshot
+          path: gesture-display.png
 
   build-windows:
     needs: test
@@ -230,14 +281,28 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -r requirements.txt pyinstaller
+      - name: Version
+        id: version
+        shell: bash
+        run: echo "version=$(python -c 'import mouse_remap; print(mouse_remap.__version__)' | tr -d '\r')" >> "$GITHUB_OUTPUT"
       - name: Build
         run: |
-          pyinstaller --noconfirm --onefile --name mouse-remap --paths . --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 scripts/app_cli.py
-          pyinstaller --noconfirm --onefile --noconsole --name mouse-remap-gui --paths . --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 scripts/app_gui.py
+          python scripts/win_version_info.py version-cli.txt mouse-remap.exe "mouse-remap"
+          python scripts/win_version_info.py version-gui.txt mouse-remap-gui.exe "mouse-remap settings"
+          pyinstaller --noconfirm --onefile --name mouse-remap --version-file version-cli.txt --paths . --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 scripts/app_cli.py
+          pyinstaller --noconfirm --onefile --noconsole --name mouse-remap-gui --version-file version-gui.txt --paths . --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 scripts/app_gui.py
+      - name: Version shows in the exe properties
+        shell: pwsh
+        run: |
+          foreach ($exe in "dist/mouse-remap.exe", "dist/mouse-remap-gui.exe") {
+            $info = (Get-Item $exe).VersionInfo
+            Write-Host "$exe : ProductVersion=$($info.ProductVersion) FileVersion=$($info.FileVersion) Description=$($info.FileDescription)"
+            if ($info.ProductVersion -ne "${{ steps.version.outputs.version }}") { throw "$exe has version '$($info.ProductVersion)'" }
+          }
       - name: Smoke test exe
         shell: bash
         run: |
-          ./dist/mouse-remap.exe --version
+          test "$(./dist/mouse-remap.exe --version | tr -d '\r')" = "${{ steps.version.outputs.version }}"
           ./dist/mouse-remap.exe --config ci.toml check
           ./dist/mouse-remap.exe --config ci.toml export exported.toml
           ./dist/mouse-remap.exe --config ci-copy.toml import exported.toml
@@ -247,7 +312,7 @@ jobs:
           ./dist/mouse-remap.exe list || true
       - uses: actions/upload-artifact@v4
         with:
-          name: mouse-remap-windows
+          name: mouse-remap-windows-${{ steps.version.outputs.version }}
           path: |
             dist/mouse-remap.exe
             dist/mouse-remap-gui.exe
@@ -262,15 +327,25 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -r requirements.txt pyinstaller
+      - name: Version
+        id: version
+        run: echo "version=$(python -c 'import mouse_remap; print(mouse_remap.__version__)')" >> "$GITHUB_OUTPUT"
       - name: Build
         run: |
           pyinstaller --noconfirm --onefile --name mouse-remap --paths . --hidden-import pynput.keyboard._darwin --hidden-import pynput.mouse._darwin scripts/app_cli.py
           pyinstaller --noconfirm --windowed --name "mouse-remap" --paths . --hidden-import pynput.keyboard._darwin --hidden-import pynput.mouse._darwin --distpath dist-app scripts/app_gui.py
-          ./dist/mouse-remap --version
+          test "$(./dist/mouse-remap --version)" = "${{ steps.version.outputs.version }}"
+          # Finder の「情報を見る」に出るバージョン。書き換えると署名が外れるので、付け直す
+          plist=dist-app/mouse-remap.app/Contents/Info.plist
+          plutil -replace CFBundleShortVersionString -string "${{ steps.version.outputs.version }}" "$plist"
+          plutil -replace CFBundleVersion -string "${{ steps.version.outputs.version }}" "$plist"
+          codesign --force --deep --sign - dist-app/mouse-remap.app
+          codesign --verify --deep --strict dist-app/mouse-remap.app
+          plutil -p "$plist" | grep -i version
           cd dist-app && zip -qry ../dist/mouse-remap-app.zip mouse-remap.app
       - uses: actions/upload-artifact@v4
         with:
-          name: mouse-remap-macos
+          name: mouse-remap-macos-${{ steps.version.outputs.version }}
           path: |
             dist/mouse-remap
             dist/mouse-remap-app.zip

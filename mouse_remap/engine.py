@@ -6,15 +6,16 @@ import collections
 import contextlib
 import json
 import logging
+import math
 import queue
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from . import hidpp
-from .actions import MACRO_STEP_GAP, NATIVE, Action, Macro, MouseButton, Output, Wait
+from .actions import MACRO_STEP_GAP, NATIVE, Action, Macro, MouseButton, Output, Wait, describe
 from .config import ButtonBinding, Config, ConfigError, Profile, load_config
 from .controls import cid_key, cid_label
 from .hidpp import Bus, ControlInfo, Device, Feature, HidppError
@@ -83,7 +84,45 @@ class GestureState:
     binding: Optional[ButtonBinding] = None  # 押した時点の割り当て（途中でアプリが変わっても使う）
     dx: int = 0
     dy: int = 0
-    fired: bool = False
+    moved: bool = False  # 一度でも判定の移動量を超えた（離してもクリックにしない）
+    shown: Optional[str] = None  # 画面に出している表示
+
+
+# ジェスチャーの向き。角度（右 = 0 度、上 = 90 度）の順
+DIRECTIONS_BY_ANGLE = ("right", "up_right", "up", "up_left", "left", "down_left", "down", "down_right")
+DIRECTION_ARROWS = {
+    "up": "↑", "down": "↓", "left": "←", "right": "→",
+    "up_left": "↖", "up_right": "↗", "down_left": "↙", "down_right": "↘",
+}
+DIRECTION_NAMES = {
+    "up": "上", "down": "下", "left": "左", "right": "右",
+    "up_left": "左上", "up_right": "右上", "down_left": "左下", "down_right": "右下",
+}
+
+
+def gesture_direction(dx: int, dy: int, assigned: Iterable[str] = ()) -> str:
+    """移動量からジェスチャーの向きを決める（dy は下向きが正）。
+
+    斜めは、その斜めに動作が割り当ててあるときだけ使う。割り当てのない斜めは、近い上下左右にする。
+    """
+    angle = math.degrees(math.atan2(-dy, dx)) % 360
+    direction = DIRECTIONS_BY_ANGLE[int((angle + 22.5) // 45) % 8]
+    if "_" in direction and direction not in assigned:
+        if abs(dx) >= abs(dy):
+            direction = "right" if dx > 0 else "left"
+        else:
+            direction = "down" if dy > 0 else "up"
+    return direction
+
+
+class GestureDisplay:
+    """ジェスチャーの向きと動作を画面に出す（何もしない版。Windows では gesture_display.py のものを使う）。"""
+
+    def show(self, text: str, final: bool) -> None:
+        pass
+
+    def hide(self) -> None:
+        pass
 
 
 @dataclass
@@ -112,6 +151,7 @@ class ManagedDevice:
     # 名前・機能の番号・ボタンの一覧など、マウスが変わらない限り同じ情報を読み終えているか。
     # スリープからの復帰では読み直さずに使い、横取りの設定だけをすぐ書き込む。
     info_ok: bool = False
+    dpi: Optional[int] = None  # いまのセンサーの DPI（ジェスチャーの距離を mm から移動量に直すため）
     thumbwheel_info: Optional[Dict[str, int]] = None
     # どれかのアプリの割り当てで横取りするボタン（標準の動作を代わりに出せるものだけ）。
     # アプリを切り替えるたびにマウスへ書き込まなくて済むよう、横取りしたままにする。
@@ -172,6 +212,7 @@ class Engine:
         self.monitor: Optional[Callable[[str], None]] = None  # monitor コマンド用
         self.stop_requested: Optional[Callable[[], bool]] = None  # stop コマンドからの終了依頼
         self.app_provider: Optional[Callable[[], Optional[str]]] = None  # 前面のアプリ名を返す関数
+        self.gesture_display: GestureDisplay = GestureDisplay()  # ジェスチャーの表示（Windows では画面に出す）
         self.current_app: Optional[str] = None
         self.recent_apps: List[str] = []  # 最近使ったアプリ（設定画面の「アプリを追加」用）
         self._app_watcher = None
@@ -350,6 +391,11 @@ class Engine:
                     md.battery = dev.battery()
                 except HidppError:
                     md.battery = None
+                if not (md.base_profile and md.base_profile.dpi):
+                    try:
+                        md.dpi = dev.get_dpi()
+                    except HidppError:
+                        md.dpi = None
             log.info("%s: 設定を適用しました（横取り中のボタン: %s）", md.name, self._diverted_names(md))
         except HidppError as e:
             md.error = str(e)
@@ -435,6 +481,7 @@ class Engine:
             if choices:
                 dpi = min(choices, key=lambda v: abs(v - profile.dpi))
             dev.set_dpi(dpi)
+            md.dpi = dpi
 
     def _diverted_somewhere(self, md: ManagedDevice) -> Set[int]:
         """共通やどれかのアプリの割り当てで横取りする、標準の動作を代わりに出せるボタン。"""
@@ -504,7 +551,7 @@ class Engine:
                 if profile is md.profile:
                     continue  # 割り当てが同じ（どちらも共通の設定など）
                 md.profile = profile
-                log.info("%s: %s 用の割り当てに切り替えました", md.name, self.config.matching_app(md.name, name) or "共通")
+                log.info("%s: %s の割り当てに切り替えました", md.name, self._profile_label(md))
                 if defer or md.pressed or md.gesture or md.held:
                     md.pending_divert = True
                 else:
@@ -671,6 +718,17 @@ class Engine:
         if md.pending_divert and not now and md.gesture is None and not md.held:
             self._try_sync(md)
 
+    def _profile_label(self, md: ManagedDevice) -> str:
+        """いま使っている割り当ての名前（ログ用）。共通の割り当てなら、そのときのアプリ名も付ける。"""
+        app = self.config.matching_app(md.name, self.current_app)
+        if app:
+            return f"{app} 用"
+        return f"共通（{self.current_app}）" if self.current_app else "共通"
+
+    def _log_press(self, md: ManagedDevice, cid: int, what: str) -> None:
+        """押したボタンで何をしたか。「反応しない」ときに、ボタンが届いていたかと、何をしたかを見られるように。"""
+        log.info("%s: %s %s [%s の割り当て]", md.name, cid_key(cid), what, self._profile_label(md))
+
     def _binding(self, md: ManagedDevice, cid: int) -> Optional[ButtonBinding]:
         return md.profile.buttons.get(cid) if md.profile else None
 
@@ -685,19 +743,25 @@ class Engine:
             return
         action = binding.click if binding is not None else NATIVE
         if action is NATIVE:
-            # このアプリでは「標準の動作」なのに、横取りの切り替えが間に合わなかった場合
+            # このアプリでは「標準の動作」。横取りしたままのボタンなので、本来の動作を代わりに出す
             if cid in NATIVE_MOUSE_BUTTONS:
                 action = MouseButton(NATIVE_MOUSE_BUTTONS[cid])
             elif cid == SHIFT_BUTTON:
                 self._toggle_ratchet(md)
+                self._log_press(md, cid, "→ 標準の動作（ラチェットの切り替え）")
                 return
             else:
+                self._log_press(md, cid, "→ 標準の動作（代わりに出せないので何もしない）")
                 return
+            what = f"→ 標準の動作（{action.text}）"
+        else:
+            what = f"→ {action.text}"
         if action.holdable:
             self._do(action.press)
             md.held[cid] = action
         else:
             self._do(action.trigger)
+        self._log_press(md, cid, what)
 
     def _toggle_ratchet(self, md: ManagedDevice) -> None:
         """モードシフトボタン本来の動作（ラチェット ⇔ フリースピン）を代わりに行う。"""
@@ -722,13 +786,36 @@ class Engine:
         g = md.gesture
         if g is not None and g.cid == cid:
             md.gesture = None
-            if not g.fired and g.binding is not None:
+            if g.moved and g.binding is not None:
+                self._finish_gesture(md, g)
+            elif g.binding is not None:
+                moved = f"（移動 x={g.dx:+d}, y={g.dy:+d}）"
                 if g.binding.click is not NATIVE:
                     self._do(g.binding.click.trigger)
+                    what = f"→ {g.binding.click.text}"
                 elif cid in NATIVE_MOUSE_BUTTONS:  # ジェスチャーだけ割り当てたボタンの、ふつうのクリック
-                    self._do(MouseButton(NATIVE_MOUSE_BUTTONS[cid]).trigger)
+                    action = MouseButton(NATIVE_MOUSE_BUTTONS[cid])
+                    self._do(action.trigger)
+                    what = f"→ 標準の動作（{action.text}）"
                 elif cid == SHIFT_BUTTON:
                     self._toggle_ratchet(md)
+                    what = "→ 標準の動作（ラチェットの切り替え）"
+                else:
+                    what = "→ 何もしない（クリックの割り当てなし）"
+                self._log_press(md, cid, f"をクリック{moved}{what}")
+
+    def _gesture_threshold(self, md: ManagedDevice) -> float:
+        """ジェスチャーと判定する移動量（マウスの移動量の単位）。
+
+        距離（mm）で設定してあれば、いまの DPI で移動量に直す。カーソルの速さ（OS の設定）は、
+        マウスから届く移動量には関係しないので、DPI だけ見ればよい。
+        """
+        profile = md.base_profile or md.profile
+        if profile is None:
+            return 50
+        if profile.gesture_distance is not None:
+            return profile.gesture_distance / 25.4 * (md.dpi or 1000)
+        return profile.gesture_threshold
 
     def _on_raw_xy(self, md: ManagedDevice, dx: int, dy: int) -> None:
         g = md.gesture
@@ -736,20 +823,47 @@ class Engine:
             return
         g.dx += dx
         g.dy += dy
-        if self.monitor is not None or g.fired or md.profile is None:
+        if self.monitor is not None or g.binding is None:
             return
-        threshold = md.profile.gesture_threshold
-        if max(abs(g.dx), abs(g.dy)) < threshold:
+        threshold = self._gesture_threshold(md)
+        far = math.hypot(g.dx, g.dy) >= threshold
+        if not g.moved and not far:
             return
-        if abs(g.dx) >= abs(g.dy):
-            direction = "right" if g.dx > 0 else "left"
+        g.moved = True
+        # 離すまで向きは決めない。いまの向きと動作を画面に出す（戻すとキャンセル）
+        if far:
+            direction = gesture_direction(g.dx, g.dy, g.binding.gestures)
+            text = f"{DIRECTION_ARROWS[direction]}  {describe(g.binding.gestures.get(direction))}"
         else:
-            direction = "down" if g.dy > 0 else "up"
-        g.fired = True
-        action = g.binding.gestures.get(direction) if g.binding else None
-        log.debug("%s: ジェスチャー %s", md.name, direction)
+            text = "×  キャンセル"
+        if text != g.shown:
+            g.shown = text
+            self._show_gesture(md, text, final=False)
+
+    def _finish_gesture(self, md: ManagedDevice, g: GestureState) -> None:
+        """ジェスチャーボタンを離したとき。動かした向きの動作をする。"""
+        moved = f"（移動 x={g.dx:+d}, y={g.dy:+d}）"
+        if math.hypot(g.dx, g.dy) < self._gesture_threshold(md):
+            self._show_gesture(md, "×  キャンセル", final=True)
+            self._log_press(md, g.cid, f"を動かしてから戻した{moved}→ キャンセル（何もしない）")
+            return
+        assert g.binding is not None
+        direction = gesture_direction(g.dx, g.dy, g.binding.gestures)
+        action = g.binding.gestures.get(direction)
         if action is not None:
             self._do(action.trigger)
+        self._show_gesture(md, f"{DIRECTION_ARROWS[direction]}  {describe(action)}", final=True)
+        what = f"→ {action.text}" if action is not None else "→ 何もしない（この向きの割り当てなし）"
+        self._log_press(md, g.cid, f"を押しながら{DIRECTION_NAMES[direction]}へ動かした{moved}{what}")
+
+    def _show_gesture(self, md: ManagedDevice, text: str, final: bool) -> None:
+        profile = md.base_profile or md.profile
+        if profile is not None and not profile.show_gesture:
+            return
+        try:
+            self.gesture_display.show(text, final)
+        except Exception as e:  # 表示できなくても動作には関係ない
+            log.debug("ジェスチャーを表示できませんでした: %s", e)
 
     # --- サムホイール -------------------------------------------------------------
 
@@ -929,6 +1043,7 @@ class Engine:
                         "via": ch.label,
                         "active": md.active,
                         "battery": md.battery[0] if md.battery else None,
+                        "dpi": md.dpi,
                         "error": md.error,
                         "controls": [
                             {
