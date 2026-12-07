@@ -888,6 +888,39 @@ class GestureDirectionTest(unittest.TestCase):
         self.assertEqual(out.take(), [("down", "cmd"), ("down", "char:d"), ("up", "char:d"), ("up", "cmd")])
 
 
+class GestureDistanceTest(unittest.TestCase):
+    """ジェスチャーの距離は mm で、マウスの DPI で移動量に直す（カーソルの速さには関係しない）。"""
+
+    def make(self, dpi_line):
+        config = CONFIG.replace("gesture_threshold = 50", "gesture_distance = 2.0").replace("dpi = 1630", dpi_line)
+        return make(config)
+
+    def press(self, eng, ch, dy):
+        ch.buttons(2, 0x00C3)
+        ch.raw_xy(2, 0, dy)
+        ch.buttons(2)
+        eng.step(0)
+
+    def test_distance_uses_dpi_set_by_config(self):
+        eng, ch, mouse, out, clock = self.make("dpi = 1630")  # 一覧から 1650 になる → 2 mm = 約 130
+        self.assertEqual(eng.channels[1].devices[2].dpi, 1650)
+        self.press(eng, ch, -120)
+        self.assertEqual(out.take()[1], ("down", "tab"))  # まだクリック（タスクビュー）
+        self.press(eng, ch, 140)
+        self.assertEqual(out.take()[1], ("down", "char:d"))  # 下へのジェスチャー
+
+    def test_distance_uses_dpi_read_from_mouse(self):
+        mouse = FakeMouse()
+        mouse.dpi = 4000
+        config = CONFIG.replace("gesture_threshold = 50", "gesture_distance = 2.0").replace("dpi = 1630", "dpi = 0")
+        eng, ch, mouse, out, clock = make(config, mouse=mouse)
+        self.assertEqual(eng.channels[1].devices[2].dpi, 4000)  # 2 mm = 約 315
+        self.press(eng, ch, 300)
+        self.assertEqual(out.take()[1], ("down", "tab"))
+        self.press(eng, ch, 330)
+        self.assertEqual(out.take()[1], ("down", "char:d"))
+
+
 CAD_CONFIG = """
 [buttons.middle]
 click = "native"

@@ -20,6 +20,7 @@ from .keyrecord import ask_keystroke, recording, split_spec
 from .config import (
     DIAGONAL_DIRECTIONS,
     GESTURE_DIRECTIONS,
+    GESTURE_DISTANCE_RANGE,
     GESTURES_SWITCH,
     MAIN_DIRECTIONS,
     ConfigError,
@@ -122,12 +123,23 @@ def gestures_switch_value(off: bool, common_off: bool, app_mode: bool) -> Option
     return not off
 
 
-def threshold_hint(threshold: int, dpi: int) -> str:
-    """ジェスチャーの移動量が、だいたい何 mm か（DPI によって変わる）。"""
-    known = dpi > 0
-    mm = threshold / (dpi if known else 1000) * 25.4
-    where = f"DPI {dpi}" if known else "DPI 1000 のとき"
-    return f"約 {mm:.1f} mm（{where}）。大きいほど、誤ってジェスチャーになりにくい"
+def gesture_distance_mm(general: Dict[str, Any], dpi: int) -> float:
+    """設定のジェスチャーの距離（mm）。古い形式（移動量 gesture_threshold）なら、DPI で mm に直す。"""
+    value = general.get("gesture_distance")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return round(float(value), 1)
+    counts = general.get("gesture_threshold", 50)
+    if isinstance(counts, bool) or not isinstance(counts, (int, float)):
+        counts = 50
+    return round(counts / (dpi if dpi > 0 else 1000) * 25.4, 1)
+
+
+def current_dpi(devices: List[Dict[str, Any]], configured: int) -> int:
+    """マウスのいまの DPI（常駐が読んだ値）。わからなければ設定の値か 1000。"""
+    for dev in devices:
+        if isinstance(dev.get("dpi"), int) and dev["dpi"] > 0:
+            return dev["dpi"]
+    return configured if configured > 0 else 1000
 
 
 def canonical_button(name: str) -> str:
@@ -706,28 +718,27 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
     ttk.Label(misc, text="ポインターの速さ DPI（0 = 変更しない）").grid(row=0, column=0, sticky="e", padx=6)
     dpi = tk.IntVar(value=int(data.get("pointer", {}).get("dpi", 0)))
     ttk.Spinbox(misc, from_=0, to=8000, increment=50, textvariable=dpi, width=8).grid(row=0, column=1, sticky="w")
-    ttk.Label(misc, text="ジェスチャーの感度（判定する移動量）").grid(row=1, column=0, sticky="e", padx=6)
+    ttk.Label(misc, text="ジェスチャーが効き始める距離").grid(row=1, column=0, sticky="e", padx=6)
     general = data.get("general", {})
-    threshold = tk.IntVar(value=int(general.get("gesture_threshold", 50)))
+    pointer_dpi = int(data.get("pointer", {}).get("dpi", 0) or 0)
+    distance = tk.DoubleVar(value=gesture_distance_mm(general, current_dpi(devices, pointer_dpi)))
     sens_row = ttk.Frame(misc)
     sens_row.grid(row=1, column=1, sticky="w")
-    ttk.Label(sens_row, text="敏感").pack(side="left")
-    ttk.Scale(sens_row, from_=10, to=300, variable=threshold, orient="horizontal", length=220,
-              command=lambda v: threshold.set(int(float(v)))).pack(side="left", padx=4)
-    ttk.Label(sens_row, text="鈍感").pack(side="left")
-    ttk.Spinbox(sens_row, from_=5, to=2000, increment=5, textvariable=threshold, width=6).pack(side="left", padx=(10, 0))
-    threshold_note = tk.StringVar()
-    ttk.Label(misc, textvariable=threshold_note, foreground="#555").grid(row=2, column=1, sticky="w")
-
-    def update_threshold_note(*_args) -> None:
-        try:
-            threshold_note.set(threshold_hint(int(threshold.get()), int(dpi.get())))
-        except (tk.TclError, ValueError):
-            pass
-
-    threshold.trace_add("write", update_threshold_note)
-    dpi.trace_add("write", update_threshold_note)
-    update_threshold_note()
+    ttk.Label(sens_row, text="短い（敏感）").pack(side="left")
+    ttk.Scale(sens_row, from_=0.5, to=8.0, variable=distance, orient="horizontal", length=200,
+              command=lambda v: distance.set(round(float(v), 1))).pack(side="left", padx=4)
+    ttk.Label(sens_row, text="長い").pack(side="left")
+    ttk.Spinbox(
+        sens_row, from_=GESTURE_DISTANCE_RANGE[0], to=GESTURE_DISTANCE_RANGE[1], increment=0.1, format="%.1f",
+        textvariable=distance, width=5,
+    ).pack(side="left", padx=(10, 2))
+    ttk.Label(sens_row, text="mm").pack(side="left")
+    ttk.Label(
+        misc,
+        text="ボタンを押したまま、この距離だけ動かすとジェスチャーになります。\n"
+        "カーソルの速さや DPI を変えても、この距離は変わりません。",
+        foreground="#555",
+    ).grid(row=2, column=1, sticky="w")
     show_gesture = tk.BooleanVar(value=general.get("show_gesture", True) is not False)
     ttk.Checkbutton(
         misc,
@@ -842,7 +853,11 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
             data["pointer"] = merge_table(data.get("pointer", {}), {"dpi": int(dpi.get())})
             data["general"] = merge_table(
                 data.get("general", {}),
-                {"gesture_threshold": int(threshold.get()), "show_gesture": bool(show_gesture.get())},
+                {
+                    "gesture_distance": round(float(distance.get()), 1),
+                    "gesture_threshold": None,  # 古い形式（移動量）は消す
+                    "show_gesture": bool(show_gesture.get()),
+                },
             )
         else:
             app = data.setdefault("app", {}).setdefault(target, {})
