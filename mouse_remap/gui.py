@@ -221,7 +221,20 @@ def cleaned_for_save(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _own_process_names() -> List[str]:
-    return [os.path.basename(sys.executable)]
+    names = [os.path.basename(sys.executable)]
+    if actions.IS_MAC:
+        names.append("Python")  # Mac で Python から開いた設定画面のアプリ名
+    return names
+
+
+def _activate_mac_app() -> None:
+    """Mac でターミナルから開いたとき、設定画面が後ろに隠れないように前面に出す。"""
+    try:
+        from AppKit import NSApplication  # pynput が依存している pyobjc に含まれる
+
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+    except Exception:
+        pass
 
 
 # --- 画面 ---------------------------------------------------------------------------
@@ -251,6 +264,7 @@ def run_gui(config_path: Path) -> int:
     if actions.IS_MAC:
         # キーの記録中に Cmd+Q を押しても終了しないようにする
         root.createcommand("::tk::mac::Quit", lambda: None if recording["active"] else root.destroy())
+        root.after(200, _activate_mac_app)
     style = ttk.Style(root)
     try:
         style.theme_use("vista" if "vista" in style.theme_names() else style.theme_use())

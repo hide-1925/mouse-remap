@@ -95,9 +95,11 @@ jobs:
                   seen.append(name)
               root.after(200, poll)
           def to_front():
-              root.attributes("-topmost", True); root.lift(); root.focus_force()
+              root.lift(); root.focus_force()
+              if sys.platform == "darwin":  # ターミナルから起動した Python のウィンドウを前面に出す
+                  from mouse_remap.gui import _activate_mac_app
+                  _activate_mac_app()
           def launch():
-              root.attributes("-topmost", False)
               if sys.platform == "darwin":
                   subprocess.Popen(["open", "-a", "TextEdit"])
               else:
