@@ -62,6 +62,7 @@ jobs:
       - name: Foreground app detection (per-app settings)
         if: runner.os != 'Linux'
         run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then open -a TextEdit || open -a Calculator || true; sleep 5; fi
           python - <<'PY'
           import sys
           from mouse_remap import foreground as fg
