@@ -1,1 +1,224 @@
 # mouse-remap
+
+Logi Options+ が使えないときのための、Logitech（ロジクール）マウスのボタン割り当てツールです。
+MX Master 3 / 3S / 4 で、Options+ の主な機能（ボタンの割り当て、ジェスチャー、サムホイール、
+SmartShift、ポインター速度）を代わりに設定します。
+
+- **インターネット接続もログインも不要**です（Options+ が「読み込み中」のまま止まる原因になりやすい通信を一切しません）
+- Logi Bolt レシーバー / Unifying レシーバー / Bluetooth 接続のどれでも使えます
+- Windows と Mac に対応しています（Linux でもおおむね動きます）
+
+> ⚠ 会社の PC で使う前に、社内ルールで許可されているか情報システム部門に確認してください。
+> このツールはマウスに設定を書き込み、キー操作を送るだけで、通信やシステム設定の変更はしません。
+
+## できること / できないこと
+
+| 機能 | 対応 |
+| --- | --- |
+| ボタンの割り当て（戻る・進む・ミドル・ジェスチャー・モードシフトなど） | ○ |
+| ジェスチャーボタン（押しながら上下左右に動かす） | ○ |
+| サムホイールの割り当て（タブ切り替え・音量など）、向きの反転 | ○ |
+| SmartShift（ラチェット/フリースピンの自動切り替え、感度） | ○ |
+| スクロール方向の反転、なめらかスクロール | ○ |
+| ポインターの速さ（DPI） | ○ |
+| マウスごとの設定（MX Master 3 と 4 で別の割り当て） | ○ |
+| アプリごとの設定、Logi Flow、Actions Ring、ハプティックの振動、ファームウェア更新、ペアリング | × |
+
+## 準備：Options+ を止める
+
+Options+ が裏で動いていると、ボタンの設定を取り合って正しく動きません。
+Options+ を終了するか、アンインストールしてください（起動時に Options+ が動いているとログに警告が出ます）。
+
+## インストール（Windows）
+
+### A. Python を使う方法（おすすめ）
+
+1. Python 3.9 以上が入っていなければ、[python.org](https://www.python.org/downloads/) からインストールします
+   （社内のソフトウェア配布ツールで入れられる場合はそちらを使ってください）。
+2. このフォルダーの **`windows_setup.bat`** をダブルクリックします。
+   必要なライブラリ（hidapi、pynput）が入り、設定画面が開きます。
+3. 設定画面の **「常駐を開始」** を押すと割り当てが有効になります。
+   **「ログイン時に自動で開始」** にチェックを入れると、次回から自動で動きます。
+
+2 回目以降は **`mouse_remap_settings.pyw`** をダブルクリックすると設定画面が開きます。
+
+### B. exe を使う方法（Python が入れられない場合）
+
+GitHub の Actions タブ → 最新の `test-and-build` → Artifacts の **mouse-remap-windows** をダウンロードします。
+
+- `mouse-remap-gui.exe` … ダブルクリックで設定画面（「常駐を開始」で割り当てが有効に）
+- `mouse-remap.exe` … コマンド版（`mouse-remap.exe list` など）
+
+署名のない exe なので、会社のセキュリティソフトに止められることがあります。その場合は A の方法を使ってください。
+
+## インストール（Mac）
+
+1. `mac_setup.command` をダブルクリックします（ライブラリが入り、設定画面が開きます）。
+2. 初回はキー操作を送るための許可が必要です。
+   **システム設定 → プライバシーとセキュリティ** の **「アクセシビリティ」** と **「入力監視」** で、
+   使っているターミナル（または Python）を許可してください。
+
+## 使い方
+
+### 設定画面
+
+`mouse_remap_settings.pyw`（Mac は `python3 -m mouse_remap gui`）で開きます。
+
+- 各ボタンの動作を一覧から選ぶか、`ctrl+shift+t` のようにキーを直接入力します
+- 「保存して反映」を押すと、動いている常駐プログラムが数秒以内に新しい設定を読み込みます
+- 上部に接続中のマウスとバッテリー残量が表示されます
+
+### 設定ファイル
+
+設定画面の代わりに、設定ファイルを直接編集することもできます（保存すると自動で反映されます）。
+
+- Windows: `%APPDATA%\mouse-remap\config.toml`
+- Mac: `~/Library/Application Support/mouse-remap/config.toml`
+
+```toml
+[general]
+gesture_threshold = 50   # ジェスチャーと判定するまでの移動量
+
+[buttons]
+back = "copy"            # 戻るボタン → コピー
+forward = "paste"        # 進むボタン → 貼り付け
+middle = "native"        # ホイール押し込み → そのまま
+shift = "native"         # ホイール後ろのボタン → そのまま
+
+[buttons.gesture]        # ジェスチャーボタン
+click = "task_view"      # 押して離す
+up = "task_view"         # 押しながら上へ
+down = "show_desktop"    # 押しながら下へ
+left = "desktop_left"
+right = "desktop_right"
+
+[thumbwheel]
+mode = "actions"         # native = 横スクロール（標準） / actions = 下の動作
+up = "prev_tab"
+down = "next_tab"
+
+[smartshift]
+mode = "smartshift"      # keep / smartshift / ratchet / freespin
+sensitivity = 12         # 1〜50
+
+[pointer]
+dpi = 1600               # 0 = 変更しない
+
+# マウスごとの上書き（名前の一部で指定）
+[device."MX Master 4".buttons]
+back = "undo"
+```
+
+ジェスチャーの方向は `click` / `up` / `down` / `left` / `right` の 5 つです。
+戻る・進むボタンなどでも、マウスが対応していれば同じ書き方でジェスチャーを使えます。
+
+### ボタンの名前
+
+| 名前 | ボタン |
+| --- | --- |
+| `gesture` | ジェスチャーボタン（親指の付け根） |
+| `back` / `forward` | 戻る / 進むボタン（親指） |
+| `middle` | ホイールの押し込み |
+| `shift` | モードシフトボタン（ホイールの後ろ。標準ではラチェット切り替え） |
+| `haptic` | MX Master 4 のハプティック センス パネル（下記の `monitor` で確認してください） |
+| `0x01A0` など | 番号でも指定できます |
+
+MX Master 4 など、ボタンの名前がわからないときは次のコマンドで確かめられます。
+
+```bash
+python -m mouse_remap list
+```
+
+```bash
+python -m mouse_remap monitor
+```
+
+`list` は接続中のマウスと割り当てできるボタンの一覧を表示し、`monitor` は押したボタンの名前を表示します
+（`monitor` は常駐を止めてから使ってください）。Windows では `windows_list_buttons.bat` でも `list` を実行できます。
+
+### 動作の書き方
+
+| 書き方 | 意味 |
+| --- | --- |
+| `native` | 変更しない（マウス本来の動作） |
+| `none` | 何もしない（ボタンを無効化） |
+| `ctrl+c`、`win+shift+s`、`alt+f4` | キーの組み合わせ（`win` と `cmd` は同じキー） |
+| `mouse:middle` | マウスボタン（`left` `right` `middle` `back` `forward` `double`） |
+| `scroll:left`、`scroll:up:3` | スクロール（方向と量） |
+| `zoom:in` / `zoom:out` | Ctrl（Mac は Cmd）＋ホイールで拡大・縮小 |
+| `run:notepad.exe` | コマンドを実行 |
+| `text:お疲れさまです` | 文字列を入力 |
+
+キーの組み合わせとマウスボタンは、ボタンを押している間だけ押しっぱなしになります（ドラッグにも使えます）。
+
+**プリセット**（Windows と Mac で自動的に適切なショートカットに変わります）:
+
+| プリセット | Windows | Mac |
+| --- | --- | --- |
+| `task_view` | Win+Tab | Mission Control (Ctrl+↑) |
+| `show_desktop` | Win+D | F11 |
+| `desktop_left` / `desktop_right` | Ctrl+Win+←/→ | Ctrl+←/→ |
+| `app_switch` | Alt+Tab | Cmd+Tab |
+| `app_expose` | Win+Tab | Ctrl+↓ |
+| `search` | Win+S | Cmd+Space |
+| `copy` `paste` `cut` `undo` `redo` `select_all` `save` `find` | Ctrl+… | Cmd+… |
+| `browser_back` / `browser_forward` | Alt+←/→ | Cmd+[ / ] |
+| `refresh` | F5 | Cmd+R |
+| `new_tab` `close_tab` `reopen_tab` `next_tab` `prev_tab` | Ctrl+T / W / Shift+T / Tab / Shift+Tab | Cmd+T / W / Shift+T, Ctrl+Tab / Shift+Tab |
+| `zoom_in` `zoom_out` `zoom_reset` | Ctrl+ホイール, Ctrl+0 | Cmd+ホイール, Cmd+0 |
+| `screenshot` | Win+Shift+S | Cmd+Shift+4 |
+| `lock` | Win+L | Ctrl+Cmd+Q |
+| `emoji` | Win+. | Ctrl+Cmd+Space |
+| `volume_up` `volume_down` `mute` `play_pause` `next_track` `prev_track` | メディアキー | メディアキー |
+| `left_click` `right_click` `middle_click` `double_click` `back_button` `forward_button` | マウスボタン | マウスボタン |
+| `scroll_left` `scroll_right` `scroll_up` `scroll_down` | スクロール | スクロール |
+
+### コマンド一覧
+
+| コマンド | 内容 |
+| --- | --- |
+| `python -m mouse_remap gui` | 設定画面を開く |
+| `python -m mouse_remap start` / `stop` | 常駐を開始 / 終了 |
+| `python -m mouse_remap run` | 常駐（このウィンドウで動かす。Ctrl+C で終了） |
+| `python -m mouse_remap autostart on` / `off` | ログイン時の自動起動 |
+| `python -m mouse_remap list` | マウスとボタンの一覧 |
+| `python -m mouse_remap monitor` | 押したボタンの名前を表示 |
+| `python -m mouse_remap check` | 設定ファイルの書き方を確認 |
+| `python -m mouse_remap config --open` | 設定ファイルをエディターで開く |
+
+`--config <ファイル>` で別の設定ファイルを、`-v` で詳しいログを使えます（例: `python -m mouse_remap -v run`）。
+
+## 困ったとき
+
+- **ボタンが効かなくなった**：常駐を止めると、横取りしていたボタンは自動で元に戻ります。
+  常駐が強制終了した場合などで戻らないときは、マウスの電源を一度切って入れ直してください。
+- **何も起きない**：`python -m mouse_remap list` でマウスが見えるか確認してください。
+  マウスがスリープしていると見えないので、動かしてから実行します。
+- **スリープ復帰後に効かない**：復帰を検知して自動で設定し直します（最大 30 秒ほどかかることがあります）。
+- **一部のアプリでだけ効かない（Windows）**：管理者権限で動いているアプリには、通常の権限のプログラムからキー操作を送れません（Windows の仕様）。
+- **ログ**：`%APPDATA%\mouse-remap\mouse-remap.log`（Mac は `~/Library/Application Support/mouse-remap/mouse-remap.log`）
+
+## 仕組み
+
+Logitech のマウスは、HID++ という通信方式でボタンの動きを変えられます。Options+ も同じ方式を使っています。
+
+1. 割り当てを変えたいボタンを「横取り（divert）」に設定すると、そのボタンは通常のクリックを送らなくなり、
+   代わりに「押された / 離された」という通知を送ってくるようになります
+2. ジェスチャーボタンは、押している間のマウスの動きも通知として受け取り、方向を判定します
+3. 通知を受け取ったら、設定に書かれたキー操作やマウス操作を OS に送ります
+
+横取りの設定はマウスの電源を切るか、このツールが終了すると元に戻ります（マウス本体に恒久的な変更は残しません）。
+SmartShift、スクロール方向、DPI はマウス本体の設定を変更するので、元に戻すときは設定画面で戻してください。
+
+## 開発
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+```bash
+python -m unittest discover -s tests -t .
+```
+
+テストは実機の代わりに偽のマウス（`tests/fakes.py`）を使います。
+GitHub Actions で Windows / Mac / Linux のテストと、Windows・Mac 向けの実行ファイルの作成を行います。

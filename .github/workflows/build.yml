@@ -1,0 +1,104 @@
+name: test-and-build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - name: Unit tests
+        run: python -m unittest discover -s tests -t . -v
+      - name: CLI smoke test
+        run: |
+          python -m mouse_remap --config ci.toml config
+          python -m mouse_remap --config ci.toml check
+          python -c "import hid; print('hid ok', len(hid.enumerate(0x046D, 0)))"
+          python -m mouse_remap list || true
+      - name: Key names resolve on this OS
+        if: runner.os != 'Linux'
+        run: |
+          python - <<'PY'
+          from mouse_remap.actions import PynputOutput, SPECIAL_KEYS, MODIFIER_ALIASES
+          out = PynputOutput()
+          names = set(SPECIAL_KEYS.values()) | set(MODIFIER_ALIASES.values())
+          missing = sorted(n for n in names if not n.startswith("char:") and not hasattr(out._keyboard.Key, n))
+          print("buttons:", sorted(out._buttons))
+          print("keys missing on this OS:", missing)
+          PY
+      - name: Start / stop / autostart
+        if: runner.os != 'Linux'
+        run: |
+          python -m mouse_remap start
+          sleep 3
+          python -m mouse_remap stop
+          python -m mouse_remap autostart on
+          python -m mouse_remap autostart
+          python -m mouse_remap autostart off
+          python - <<'PY'
+          from mouse_remap.config import config_dir
+          print((config_dir() / "mouse-remap.log").read_text("utf-8"))
+          PY
+
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt pyinstaller
+      - name: Build
+        run: |
+          pyinstaller --noconfirm --onefile --name mouse-remap --paths . --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 scripts/app_cli.py
+          pyinstaller --noconfirm --onefile --noconsole --name mouse-remap-gui --paths . --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 scripts/app_gui.py
+      - name: Smoke test exe
+        shell: bash
+        run: |
+          ./dist/mouse-remap.exe --version
+          ./dist/mouse-remap.exe --config ci.toml check
+          ./dist/mouse-remap.exe list || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mouse-remap-windows
+          path: |
+            dist/mouse-remap.exe
+            dist/mouse-remap-gui.exe
+            README.md
+
+  build-macos:
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt pyinstaller
+      - name: Build
+        run: |
+          pyinstaller --noconfirm --onefile --name mouse-remap --paths . --hidden-import pynput.keyboard._darwin --hidden-import pynput.mouse._darwin scripts/app_cli.py
+          pyinstaller --noconfirm --windowed --name "mouse-remap" --paths . --hidden-import pynput.keyboard._darwin --hidden-import pynput.mouse._darwin --distpath dist-app scripts/app_gui.py
+          ./dist/mouse-remap --version
+          cd dist-app && zip -qry ../dist/mouse-remap-app.zip mouse-remap.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mouse-remap-macos
+          path: |
+            dist/mouse-remap
+            dist/mouse-remap-app.zip
+            README.md

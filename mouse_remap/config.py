@@ -1,0 +1,346 @@
+"""設定ファイル（TOML）の読み書き."""
+
+from __future__ import annotations
+
+import copy
+import os
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from . import actions
+from .actions import NATIVE, Action
+from .controls import cid_from_name
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover
+    import tomli as tomllib
+
+APP_NAME = "mouse-remap"
+GESTURE_DIRECTIONS = ("up", "down", "left", "right")
+BUTTON_KEYS = ("click",) + GESTURE_DIRECTIONS
+
+
+class ConfigError(Exception):
+    pass
+
+
+# --- 置き場所 -------------------------------------------------------------------
+
+
+def config_dir() -> Path:
+    if sys.platform.startswith("win"):
+        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / APP_NAME
+
+
+def default_config_path() -> Path:
+    return config_dir() / "config.toml"
+
+
+# --- 設定の中身 -------------------------------------------------------------------
+
+
+@dataclass
+class ButtonBinding:
+    cid: int
+    click: Any = NATIVE  # Action または NATIVE
+    gestures: Dict[str, Action] = field(default_factory=dict)
+
+    @property
+    def diverted(self) -> bool:
+        return self.click is not NATIVE or bool(self.gestures)
+
+    @property
+    def has_gestures(self) -> bool:
+        return bool(self.gestures)
+
+
+@dataclass
+class ThumbwheelConfig:
+    divert: bool = False
+    invert: Optional[bool] = None
+    up: Optional[Action] = None
+    down: Optional[Action] = None
+    step: int = 0  # 0 = 自動
+
+
+@dataclass
+class SmartShiftConfig:
+    mode: str = "keep"  # keep / smartshift / ratchet / freespin
+    sensitivity: int = 10
+    torque: int = 0  # 0 = 変更しない
+
+
+@dataclass
+class Profile:
+    buttons: Dict[int, ButtonBinding] = field(default_factory=dict)
+    thumbwheel: ThumbwheelConfig = field(default_factory=ThumbwheelConfig)
+    smartshift: SmartShiftConfig = field(default_factory=SmartShiftConfig)
+    wheel_invert: Optional[bool] = None
+    wheel_smooth: Optional[bool] = None
+    dpi: int = 0  # 0 = 変更しない
+    gesture_threshold: int = 50
+
+
+def _parse_action(value: Any, where: str, mac: bool):
+    if isinstance(value, bool) or not isinstance(value, (str, type(None))):
+        raise ConfigError(f"{where}: 動作は文字列で書いてください（例: \"ctrl+c\"）")
+    try:
+        return actions.parse_action(value, mac)
+    except ValueError as e:
+        raise ConfigError(f"{where}: {e}") from None
+
+
+def _parse_button(name: str, value: Any, mac: bool) -> ButtonBinding:
+    cid = cid_from_name(name)
+    if cid is None:
+        raise ConfigError(f"buttons.{name}: 不明なボタン名です（`list` コマンドで確認できます）")
+    binding = ButtonBinding(cid)
+    if isinstance(value, dict):
+        for key, spec in value.items():
+            if key not in BUTTON_KEYS:
+                raise ConfigError(f"buttons.{name}.{key}: 使えるのは {', '.join(BUTTON_KEYS)} です")
+            action = _parse_action(spec, f"buttons.{name}.{key}", mac)
+            if key == "click":
+                binding.click = action
+            elif action is not NATIVE:
+                binding.gestures[key] = action
+        # ジェスチャーを使うボタンは必ず横取りするので、クリックが native なら何もしない
+        if binding.gestures and binding.click is NATIVE:
+            binding.click = actions.NoAction()
+    else:
+        binding.click = _parse_action(value, f"buttons.{name}", mac)
+    return binding
+
+
+def _bool_or_none(table: Dict[str, Any], key: str, where: str) -> Optional[bool]:
+    if key not in table:
+        return None
+    value = table[key]
+    if isinstance(value, str) and value.lower() == "keep":
+        return None
+    if not isinstance(value, bool):
+        raise ConfigError(f"{where}.{key}: true か false で書いてください")
+    return value
+
+
+def _int(table: Dict[str, Any], key: str, default: int, where: str, lo: int, hi: int) -> int:
+    value = table.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+        raise ConfigError(f"{where}.{key}: {lo}〜{hi} の整数で書いてください")
+    return value
+
+
+def build_profile(data: Dict[str, Any], mac: Optional[bool] = None) -> Profile:
+    if mac is None:
+        mac = actions.IS_MAC
+    profile = Profile()
+
+    general = data.get("general", {})
+    profile.gesture_threshold = _int(general, "gesture_threshold", 50, "general", 5, 2000)
+
+    for name, value in data.get("buttons", {}).items():
+        binding = _parse_button(name, value, mac)
+        profile.buttons[binding.cid] = binding
+
+    tw = data.get("thumbwheel", {})
+    mode = str(tw.get("mode", "native")).lower()
+    if mode not in ("native", "actions"):
+        raise ConfigError("thumbwheel.mode: native か actions です")
+    profile.thumbwheel = ThumbwheelConfig(
+        divert=mode == "actions",
+        invert=_bool_or_none(tw, "invert", "thumbwheel"),
+        up=_optional_action(tw.get("up"), "thumbwheel.up", mac),
+        down=_optional_action(tw.get("down"), "thumbwheel.down", mac),
+        step=_int(tw, "step", 0, "thumbwheel", 0, 10000),
+    )
+
+    ss = data.get("smartshift", {})
+    ss_mode = str(ss.get("mode", "keep")).lower()
+    if ss_mode not in ("keep", "smartshift", "ratchet", "freespin"):
+        raise ConfigError("smartshift.mode: keep / smartshift / ratchet / freespin のどれかです")
+    profile.smartshift = SmartShiftConfig(
+        mode=ss_mode,
+        sensitivity=_int(ss, "sensitivity", 10, "smartshift", 1, 50),
+        torque=_int(ss, "torque", 0, "smartshift", 0, 100),
+    )
+
+    wheel = data.get("wheel", {})
+    profile.wheel_invert = _bool_or_none(wheel, "invert", "wheel")
+    profile.wheel_smooth = _bool_or_none(wheel, "smooth", "wheel")
+
+    pointer = data.get("pointer", {})
+    profile.dpi = _int(pointer, "dpi", 0, "pointer", 0, 32000)
+    return profile
+
+
+def _optional_action(value: Any, where: str, mac: bool) -> Optional[Action]:
+    action = _parse_action(value, where, mac)
+    return None if action is NATIVE else action
+
+
+def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    result = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = deep_merge(result[key], value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+class Config:
+    """読み込んだ設定。デバイス名ごとの上書き（[device."名前"]）にも対応する。"""
+
+    def __init__(self, data: Dict[str, Any], mac: Optional[bool] = None):
+        self.data = data
+        self.mac = actions.IS_MAC if mac is None else mac
+        base = {k: v for k, v in data.items() if k != "device"}
+        self._base = base
+        self._overrides: List[tuple] = []
+        for name, table in data.get("device", {}).items():
+            if not isinstance(table, dict):
+                raise ConfigError(f"device.{name}: テーブルで書いてください")
+            self._overrides.append((name.lower(), table))
+        # 書式の誤りは読み込み時にまとめて検出する
+        build_profile(base, self.mac)
+        for name, table in self._overrides:
+            build_profile(deep_merge(base, table), self.mac)
+
+    def profile_for(self, device_name: str) -> Profile:
+        merged = self._base
+        lname = device_name.lower()
+        for name, table in self._overrides:
+            if name in lname:
+                merged = deep_merge(merged, table)
+        return build_profile(merged, self.mac)
+
+
+def parse_config_text(text: str, mac: Optional[bool] = None) -> Config:
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"設定ファイルの書式が正しくありません: {e}") from None
+    return Config(data, mac)
+
+
+def load_config(path: Path, mac: Optional[bool] = None) -> Config:
+    if not path.exists():
+        write_default_config(path, mac)
+    return parse_config_text(path.read_text(encoding="utf-8"), mac)
+
+
+def write_default_config(path: Path, mac: Optional[bool] = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(default_config_text(actions.IS_MAC if mac is None else mac), encoding="utf-8")
+
+
+def default_config_text(mac: bool) -> str:
+    gesture_down = "app_expose" if mac else "show_desktop"
+    return f"""\
+# mouse-remap 設定ファイル
+# 保存すると、動いている mouse-remap が数秒以内に読み込み直します。
+#
+# 動作の書き方:
+#   "native"        変更しない（マウス本来の動作）
+#   "none"          何もしない（ボタンを無効化）
+#   "ctrl+c"        キーの組み合わせ（win / cmd / ctrl / alt / shift / f1〜f20 / left など）
+#   "copy"          プリセット（一覧は README を参照。OS に合わせたキーに変換されます）
+#   "mouse:middle"  マウスボタン（left / right / middle / back / forward / double）
+#   "scroll:left"   スクロール（up / down / left / right）
+#   "zoom:in"       拡大（zoom:out で縮小）
+#   "run:notepad"   コマンドを実行
+#   "text:お疲れさまです"  文字列を入力
+
+[general]
+# ジェスチャーと判定するまでの移動量（小さいほど敏感）
+gesture_threshold = 50
+
+[buttons]
+back = "native"       # 戻るボタン
+forward = "native"    # 進むボタン
+middle = "native"     # ホイール押し込み
+shift = "native"      # ホイール後ろのボタン（native のままならラチェット/フリースピン切替）
+
+# ジェスチャーボタン（親指の付け根）: 押してマウスを動かした方向で動作が変わる
+[buttons.gesture]
+click = "task_view"
+up = "task_view"
+down = "{gesture_down}"
+left = "desktop_left"
+right = "desktop_right"
+
+# MX Master 4 の親指前方のパネルなど、ほかのボタンも名前か番号で指定できます。
+# `python -m mouse_remap list` で使えるボタンの一覧を表示できます。
+# [buttons.haptic]
+# click = "screenshot"
+
+[thumbwheel]
+mode = "native"       # native: 横スクロール（標準） / actions: 下の up/down を実行
+# invert = false      # 横スクロールの向きを反転
+up = "prev_tab"       # mode = "actions" のとき、上（奥）へ回したときの動作
+down = "next_tab"     # mode = "actions" のとき、下（手前）へ回したときの動作
+step = 0              # 1 回の動作に必要な回転量（0 = 自動）
+
+[smartshift]
+mode = "keep"         # keep（変更しない） / smartshift / ratchet（常にカリカリ） / freespin（常に高速）
+sensitivity = 10      # smartshift のとき、高速回転に切り替わる速さ（1〜50）
+
+[wheel]
+# invert = false      # 縦スクロールの向きを反転
+# smooth = true       # 高解像度（なめらか）スクロール
+
+[pointer]
+dpi = 0               # ポインターの速さ（DPI）。0 = 変更しない（例: 1000, 1600, 2000）
+
+# デバイスごとの上書き。名前の一部で指定します（例: "MX Master 4"）
+# [device."MX Master 4".buttons]
+# back = "copy"
+# forward = "paste"
+"""
+
+
+# --- 書き出し（GUI から保存するとき用） -------------------------------------------
+
+
+def _toml_key(key: str) -> str:
+    if key and all(c.isalnum() or c in "_-" for c in key):
+        return key
+    return _toml_value(key)
+
+
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
+        return f'"{escaped}"'
+    raise TypeError(f"TOML に書けない値です: {value!r}")
+
+
+def dump_toml(data: Dict[str, Any], header: str = "") -> str:
+    lines: List[str] = [header.rstrip()] if header else []
+
+    def emit_table(path: List[str], table: Dict[str, Any]) -> None:
+        scalars = [(k, v) for k, v in table.items() if not isinstance(v, dict)]
+        tables = [(k, v) for k, v in table.items() if isinstance(v, dict)]
+        if path and (scalars or not tables):
+            if lines:
+                lines.append("")
+            lines.append("[" + ".".join(_toml_key(p) for p in path) + "]")
+        for k, v in scalars:
+            lines.append(f"{_toml_key(k)} = {_toml_value(v)}")
+        for k, v in tables:
+            emit_table(path + [k], v)
+
+    emit_table([], data)
+    return "\n".join(lines) + "\n"
