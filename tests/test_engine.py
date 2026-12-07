@@ -332,7 +332,7 @@ class ReconnectTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             eng.status_path = Path(tmp) / "status.json"
             eng.identity = {"command": "x run", "stamp": "abc"}
-            eng._write_status()
+            eng._write_status_now()
             data = json.loads(eng.status_path.read_text("utf-8"))
         self.assertEqual(data["process"], {"command": "x run", "stamp": "abc"})
 
@@ -635,7 +635,10 @@ class PerAppTest(unittest.TestCase):
 
     def test_switching_apps_changes_diversion(self):
         eng, ch, mouse, out = make_app("explorer.exe")
-        self.assertEqual(mouse.reporting[0x0056], 0x00)
+        # forward と shift は Excel でだけ割り当てているが、標準の動作を代わりに出せるので、
+        # どのアプリでも横取りしたままにする（切り替えのたびにマウスへ書き込まない）
+        self.assertEqual(mouse.reporting[0x0056], 0x01)
+        self.assertEqual(mouse.reporting[0x00C4], 0x01)
         self.assertEqual(mouse.thumbwheel[0], 0)
         eng.events.put(("app", "EXCEL.EXE"))
         eng.step(0)
@@ -643,8 +646,7 @@ class PerAppTest(unittest.TestCase):
         self.assertEqual(mouse.reporting[0x00C4], 0x01)
         eng.events.put(("app", "chrome.exe"))
         eng.step(0)
-        self.assertEqual(mouse.reporting[0x0056], 0x00)  # 共通の設定（native）に戻る
-        self.assertEqual(mouse.reporting[0x00C4], 0x00)
+        self.assertEqual(mouse.reporting[0x0056], 0x01)
         self.assertEqual(mouse.thumbwheel[0], 1)  # Chrome ではサムホイールを横取り
         ch.thumbwheel(1, -12, status=1)
         eng.step(0)
@@ -655,8 +657,29 @@ class PerAppTest(unittest.TestCase):
         eng.events.put(("app", "notepad.exe"))
         eng.step(0)
         self.assertEqual(mouse.thumbwheel[0], 0)
-        self.assertEqual(mouse.reporting[0x0053], 0x00)  # メモ帳では戻るボタンは標準の動作
+        self.assertEqual(mouse.reporting[0x0053], 0x01)  # メモ帳では標準の動作だが、横取りしたまま代わりに出す
         self.assertEqual(mouse.reporting[0x00C3], 0x11)  # 書いていないジェスチャーは共通の設定
+        ch.buttons(1, 0x0053)
+        ch.buttons(1)
+        eng.step(0)
+        self.assertEqual(out.take(), [("mdown", "back"), ("mup", "back")])
+
+    def test_switching_between_apps_writes_nothing_to_the_mouse(self):
+        eng, ch, mouse, out = make_app("explorer.exe")
+        before = reporting_writes(mouse)
+        for app in ("EXCEL.EXE", "explorer.exe", "notepad.exe", "EXCEL.EXE", "Teams.exe"):
+            eng.events.put(("app", app))
+            eng.step(0)
+        self.assertEqual(reporting_writes(mouse), before)
+
+    def test_native_buttons_are_sent_in_place_of_the_mouse(self):
+        eng, ch, mouse, out = make_app("explorer.exe")
+        ch.buttons(1, 0x0056)  # 共通の設定では forward は標準の動作
+        eng.step(0)
+        self.assertEqual(out.take(), [("mdown", "forward")])
+        ch.buttons(1)
+        eng.step(0)
+        self.assertEqual(out.take(), [("mup", "forward")])
 
     def test_apps_without_settings_cause_no_writes(self):
         eng, ch, mouse, out = make_app("explorer.exe")
@@ -689,12 +712,31 @@ class PerAppTest(unittest.TestCase):
         ch.buttons(1, 0x0053)
         eng.step(0)
         self.assertEqual(out.take(), [("down", "ctrl"), ("down", "char:z")])
-        # 押している間は横取りの設定を変えない
-        self.assertEqual(mouse.reporting[0x0056], 0x00)
         ch.buttons(1)
         eng.step(0)
         self.assertEqual(out.take(), [("up", "char:z"), ("up", "ctrl")])
-        self.assertEqual(mouse.reporting[0x0056], 0x01)  # 離したあとで切り替えた
+        # Excel でだけ割り当てた forward も、切り替え直後の 1 回目から効く（前から横取りしている）
+        current[0] = "explorer.exe"
+        eng.events.put(("app", "explorer.exe"))
+        eng.step(0)
+        current[0] = "EXCEL.EXE"
+        ch.buttons(1, 0x0056)
+        ch.buttons(1)
+        eng.step(0)
+        self.assertEqual(out.take(), [("down", "ctrl"), ("down", "char:y"), ("up", "char:y"), ("up", "ctrl")])
+
+    def test_gesture_only_button_still_clicks(self):
+        config = APP_CONFIG.replace('[app."notepad.exe".buttons]\nback = "native"', '[app."notepad.exe".buttons.back]\nclick = "native"\nup = "copy"')
+        eng = Engine(parse_config_text(config, mac=False), RecordingOutput(), clock=FakeClock())
+        eng.current_app = "notepad.exe"
+        mouse = FakeMouse()
+        ch = FakeChannel(True, {1: mouse})
+        eng.add_channel(ch, True, "Bolt")
+        eng.step(0)
+        ch.buttons(1, 0x0053)  # 動かさずに離した = ふつうの「戻る」
+        ch.buttons(1)
+        eng.step(0)
+        self.assertEqual(eng.output.take(), [("mdown", "back"), ("mup", "back")])
 
     def test_gesture_keeps_binding_from_press_time(self):
         eng, ch, mouse, out = make_app("EXCEL.EXE")
@@ -717,7 +759,7 @@ class PerAppTest(unittest.TestCase):
         eng.step(0)
         self.assertEqual(out.take(), [])
         self.assertEqual(mouse.smartshift[0], 1)  # フリースピンに切り替えた
-        self.assertEqual(mouse.reporting[0x00C4], 0x00)
+        self.assertEqual(mouse.reporting[0x00C4], 0x01)
 
     def test_status_reports_current_app(self):
         import json
@@ -734,5 +776,66 @@ class PerAppTest(unittest.TestCase):
             self.assertEqual(status["app_settings"], "chrome.exe")
             eng.events.put(("app", "excel.exe"))
             eng.step(0)
+            eng.clock.advance(engine_mod.STATUS_MIN_INTERVAL)  # 状態ファイルは 1 秒に 1 回まで
+            eng.step(0)
             status = json.loads(eng.status_path.read_text("utf-8"))
             self.assertEqual(status["recent_apps"][:2], ["excel.exe", "chrome.exe"])
+
+
+class PressDelayLogTest(unittest.TestCase):
+    def _press_received_earlier(self, eng, ch, seconds):
+        ch.buttons(2, 0x0053)
+        kind, cid, report, received = eng.events.get_nowait()
+        eng.events.put((kind, cid, report, received - seconds))
+
+    def test_slow_press_is_logged_with_cause(self):
+        eng, ch, mouse, out, clock = make()
+        now = engine_mod.time.perf_counter()
+        eng._slow_work.append(("アプリ切り替えでのマウスへの書き込み", now - 0.15, now - 0.02))
+        self._press_received_earlier(eng, ch, 0.2)
+        with self.assertLogs("mouse_remap.engine", "INFO") as logs:
+            eng.step(0)
+        self.assertIn("back を押してから動作するまで", logs.output[0])
+        self.assertIn("アプリ切り替えでのマウスへの書き込み 130 ms", logs.output[0])
+        self.assertEqual(out.take()[:2], [("down", "ctrl"), ("down", "char:c")])
+
+    def test_quick_press_is_not_logged(self):
+        eng, ch, mouse, out, clock = make()
+        ch.buttons(2, 0x0053)
+        with self.assertNoLogs("mouse_remap.engine", "INFO"):
+            eng.step(0)
+
+
+class ForegroundCacheTest(unittest.TestCase):
+    def test_same_window_is_not_looked_up_again(self):
+        import ctypes
+        from ctypes import wintypes
+        from unittest import mock
+
+        from mouse_remap import foreground
+
+        state = {"hwnd": 100, "pid": 7}
+
+        class User32:
+            def GetForegroundWindow(self):
+                return state["hwnd"]
+
+            def GetWindowThreadProcessId(self, hwnd, pid_ref):
+                pid_ref._obj.value = state["pid"]
+                return 1
+
+        lookups = []
+
+        def lookup(hwnd):
+            lookups.append(hwnd)
+            return ("EXCEL.EXE" if hwnd == 100 else "chrome.exe", state["pid"])
+
+        win = (ctypes, wintypes, User32(), None, None)
+        with mock.patch.object(foreground, "_win32", return_value=win), mock.patch.object(
+            foreground, "_windows_foreground_lookup", side_effect=lookup
+        ), mock.patch.object(foreground, "_last_foreground", None):
+            for _ in range(5):
+                self.assertEqual(foreground._windows_foreground_info(), ("EXCEL.EXE", 7))
+            state.update(hwnd=200, pid=9)
+            self.assertEqual(foreground._windows_foreground_info(), ("chrome.exe", 9))
+        self.assertEqual(lookups, [100, 200])

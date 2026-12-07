@@ -80,11 +80,12 @@ class ConfigTest(unittest.TestCase):
         self.assertIn(0x00C4, p.buttons)
         self.assertIn(0x01A0, p.buttons)
 
-    def test_gesture_without_click_swallows_click(self):
-        cfg = parse_config_text('[buttons.gesture]\nup = "copy"\n', mac=False)
-        b = cfg.profile_for("x").buttons[0x00C3]
-        self.assertTrue(b.diverted)
-        self.assertIsInstance(b.click, NoAction)
+    def test_gesture_without_click_keeps_native_click(self):
+        cfg = parse_config_text('[buttons.gesture]\nup = "copy"\n[buttons.back]\ndown = "paste"\n', mac=False)
+        for cid in (0x00C3, 0x0053):
+            b = cfg.profile_for("x").buttons[cid]
+            self.assertTrue(b.diverted)
+            self.assertIs(b.click, NATIVE)  # 動かさずに離したら、マウス本来のクリックを代わりに送る
 
     def test_errors_are_reported_with_location(self):
         cases = {

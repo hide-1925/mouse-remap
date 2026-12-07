@@ -83,6 +83,15 @@ jobs:
               print("foreground:", fg._windows_foreground())
               print("running:", fg._windows_running_apps())
           print("public:", fg.get_foreground_app(), fg.list_running_apps())
+          # ボタンを押すたびに呼ぶので、速いことを確かめる（同じウィンドウなら覚えた結果を使う）
+          import time
+          start = time.perf_counter()
+          for _ in range(1000):
+              fg.get_foreground_app()
+          per_call = (time.perf_counter() - start)
+          print(f"get_foreground_app: {per_call:.3f} ms per call")
+          if sys.platform.startswith("win"):
+              assert per_call < 5, per_call
           PY
       - name: Settings window picks up the app the user switches to (informational)
         if: runner.os != 'Linux'

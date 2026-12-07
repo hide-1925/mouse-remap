@@ -85,11 +85,31 @@ def _win_process_name(hwnd) -> Optional[str]:
     return info[0] if info else None
 
 
+# 前回調べたウィンドウとその結果 (hwnd, プロセス ID, (名前, プロセス ID))。
+# ボタンを押すたびと 0.3 秒ごとに調べるので、同じウィンドウならプロセスを開き直さない
+# （セキュリティソフトが入った PC では、ほかのプロセスを開くのに時間がかかることがあるため）。
+_last_foreground: Optional[Tuple[int, int, Tuple[str, int]]] = None
+
+
 def _windows_foreground_info() -> Optional[Tuple[str, int]]:
+    global _last_foreground
     ctypes, wintypes, user32, kernel32, enum_proc = _win32()
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
         return None
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    cached = _last_foreground
+    if cached is not None and cached[0] == hwnd and cached[1] == pid.value:
+        return cached[2]
+    info = _windows_foreground_lookup(hwnd)
+    if info and info[0].lower() != "applicationframehost.exe":
+        _last_foreground = (hwnd, pid.value, info)
+    return info
+
+
+def _windows_foreground_lookup(hwnd) -> Optional[Tuple[str, int]]:
+    ctypes, wintypes, user32, kernel32, enum_proc = _win32()
     info = _win_process(hwnd)
     if info and info[0].lower() == "applicationframehost.exe":
         # ストアアプリ（電卓など）は枠のプロセスの中に本体のウィンドウがある

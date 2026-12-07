@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import json
 import logging
 import queue
@@ -33,6 +34,11 @@ FAST_RESCAN_PERIOD = 30.0
 # 横取りしたボタンが「標準の動作」のときに代わりに送るマウスボタン
 NATIVE_MOUSE_BUTTONS = {0x0050: "left", 0x0051: "right", 0x0052: "middle", 0x0053: "back", 0x0056: "forward"}
 SHIFT_BUTTON = 0x00C4
+# 横取りしたままでも「標準の動作」を代わりに出せるボタン
+EMULATED_NATIVE = frozenset(NATIVE_MOUSE_BUTTONS) | {SHIFT_BUTTON}
+SLOW_PRESS = 0.05  # ボタンを押してから動作するまでにこれ以上かかったら、原因をログに残す
+SLOW_WORK = 0.02  # これ以上かかった処理を覚えておく（遅れた原因として出すため）
+STATUS_MIN_INTERVAL = 1.0  # 状態ファイルを書く間隔の下限
 RECENT_APPS = 20
 MAX_QUEUED_MACROS = 20
 
@@ -107,6 +113,9 @@ class ManagedDevice:
     # スリープからの復帰では読み直さずに使い、横取りの設定だけをすぐ書き込む。
     info_ok: bool = False
     thumbwheel_info: Optional[Dict[str, int]] = None
+    # どれかのアプリの割り当てで横取りするボタン（標準の動作を代わりに出せるものだけ）。
+    # アプリを切り替えるたびにマウスへ書き込まなくて済むよう、横取りしたままにする。
+    keep_diverted: Set[int] = field(default_factory=set)
     wpid: Optional[bytes] = None  # レシーバーが知らせるマウスの種類（入れ替わりの検出用）
 
 
@@ -167,6 +176,10 @@ class Engine:
         self.recent_apps: List[str] = []  # 最近使ったアプリ（設定画面の「アプリを追加」用）
         self._app_watcher = None
         self.identity: Dict[str, Any] = {}  # 状態ファイルに書く、この常駐の版や場所（設定画面が見分けるため）
+        self._status_dirty = False
+        self._status_written = float("-inf")
+        self._received_at: Optional[float] = None  # いま処理しているレポートを受け取った時刻（perf_counter）
+        self._slow_work: "collections.deque[Tuple[str, float, float]]" = collections.deque(maxlen=30)
 
     # --- 外部からの操作 ---------------------------------------------------------
 
@@ -183,7 +196,7 @@ class Engine:
     def add_channel(self, channel, is_receiver: bool, label: str, key=None) -> ChannelState:
         cid = self._next_id
         self._next_id += 1
-        bus = Bus(channel.write, lambda r, c=cid: self.events.put(("report", c, r)))
+        bus = Bus(channel.write, lambda r, c=cid: self.events.put(("report", c, r, time.perf_counter())))
         state = ChannelState(cid, channel, bus, is_receiver, label)
         self.channels[cid] = state
         if key is not None:
@@ -288,7 +301,8 @@ class Engine:
             del self._scheduled[key]
             ch = self.channels.get(key[0])
             if ch is not None:
-                self._setup_device(ch, key[1])
+                with self._work("マウスへの設定の書き込み（接続・復帰・設定の保存）"):
+                    self._setup_device(ch, key[1])
 
     def _setup_device(self, ch: ChannelState, number: int) -> None:
         key = (ch.id, number)
@@ -367,6 +381,7 @@ class Engine:
         md.profile = self.config.profile_for(md.name, self.current_app)
         md.pending_divert = False
         self._release_all(md)
+        md.keep_diverted = self._diverted_somewhere(md)
 
         controls = {c.cid: c for c in md.controls}
         for cid, binding in md.profile.buttons.items():
@@ -421,6 +436,15 @@ class Engine:
                 dpi = min(choices, key=lambda v: abs(v - profile.dpi))
             dev.set_dpi(dpi)
 
+    def _diverted_somewhere(self, md: ManagedDevice) -> Set[int]:
+        """共通やどれかのアプリの割り当てで横取りする、標準の動作を代わりに出せるボタン。"""
+        cids: Set[int] = set()
+        for app in [None] + self.config.app_names():
+            for cid, binding in self.config.profile_for(md.name, app).buttons.items():
+                if binding.diverted and cid in EMULATED_NATIVE:
+                    cids.add(cid)
+        return cids
+
     def _desired_diversion(self, md: ManagedDevice) -> Tuple[Dict[int, bool], bool]:
         """いまの割り当てで横取りが必要なボタン（→ raw XY も必要か）と、サムホイールを横取りするか。"""
         wanted: Dict[int, bool] = {}
@@ -436,6 +460,8 @@ class Engine:
             binding = profile.buttons.get(c.cid) if profile else None
             if binding is not None and binding.diverted:
                 wanted[c.cid] = binding.has_gestures and c.raw_xy
+            elif c.cid in md.keep_diverted:
+                wanted[c.cid] = False  # このアプリでは標準の動作。押されたら代わりに出す
         thumb = md.has_thumbwheel and (self.monitor is not None or bool(profile and profile.thumbwheel.divert))
         return wanted, thumb
 
@@ -491,9 +517,39 @@ class Engine:
         self.recent_apps.insert(0, name)
         del self.recent_apps[RECENT_APPS:]
 
+    # --- 反応の遅れの記録 ---------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _work(self, label: str):
+        """時間のかかった処理を覚えておく（ボタンの反応が遅れたときに、原因としてログに出す）。"""
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            end = time.perf_counter()
+            if end - start >= SLOW_WORK:
+                self._slow_work.append((label, start, end))
+
+    def _note_press_delay(self, md: ManagedDevice, cids: List[int]) -> None:
+        if self._received_at is None:
+            return
+        now = time.perf_counter()
+        delay = now - self._received_at
+        if delay < SLOW_PRESS:
+            return
+        causes = [f"{label} {round((end - start) * 1000)} ms" for label, start, end in self._slow_work if end > self._received_at - 0.5]
+        log.info(
+            "%s: %s を押してから動作するまで %d ms かかりました（%s）",
+            md.name,
+            ", ".join(cid_key(c) for c in cids),
+            round(delay * 1000),
+            "その間の処理: " + "、".join(causes) if causes else "原因になる処理は見つかりません。PC が忙しかったのかもしれません",
+        )
+
     def _try_sync(self, md: ManagedDevice) -> None:
         try:
-            self._sync_diversion(md)
+            with self._work("アプリ切り替えでのマウスへの書き込み"):
+                self._sync_diversion(md)
         except HidppError as e:
             log.info("%s: 割り当ての切り替えに失敗しました（次の接続時に設定します）: %s", md.name, e)
             self._mark_inactive(md)
@@ -504,7 +560,8 @@ class Engine:
         if self.app_provider is None or self.monitor is not None:
             return
         try:
-            name = self.app_provider()
+            with self._work("前面のアプリの確認"):
+                name = self.app_provider()
         except Exception:
             return
         if name and name != self.current_app:
@@ -606,6 +663,8 @@ class Engine:
             self._refresh_app()
         for cid in new:
             self._button_down(md, cid)
+        if new:
+            self._note_press_delay(md, new)
         for cid in [c for c in md.pressed if c not in now]:
             self._button_up(md, cid)
         md.pressed = now
@@ -663,8 +722,13 @@ class Engine:
         g = md.gesture
         if g is not None and g.cid == cid:
             md.gesture = None
-            if not g.fired and g.binding is not None and g.binding.click is not NATIVE:
-                self._do(g.binding.click.trigger)
+            if not g.fired and g.binding is not None:
+                if g.binding.click is not NATIVE:
+                    self._do(g.binding.click.trigger)
+                elif cid in NATIVE_MOUSE_BUTTONS:  # ジェスチャーだけ割り当てたボタンの、ふつうのクリック
+                    self._do(MouseButton(NATIVE_MOUSE_BUTTONS[cid]).trigger)
+                elif cid == SHIFT_BUTTON:
+                    self._toggle_ratchet(md)
 
     def _on_raw_xy(self, md: ManagedDevice, dx: int, dy: int) -> None:
         g = md.gesture
@@ -714,7 +778,8 @@ class Engine:
 
     def _do(self, fn: Callable[[Output], None]) -> None:
         try:
-            fn(self._action_output)
+            with self._work("キー操作・マウス操作の送信"):
+                fn(self._action_output)
         except Exception as e:
             log.warning("動作の実行に失敗しました: %s", e)
 
@@ -777,16 +842,8 @@ class Engine:
                 if md.pressed or md.gesture:
                     continue
                 try:
-                    lost = False
-                    if md.diverted:
-                        cid = min(md.diverted)
-                        lost = not (md.device.get_cid_reporting(cid) & hidpp.MapFlag.DIVERTED)
-                    else:
-                        md.device.ping(timeout=1.0)
-                    try:
-                        md.battery = md.device.battery()
-                    except HidppError:
-                        pass
+                    with self._work("定期確認（設定が消えていないか・電池）"):
+                        lost = self._check_device(md)
                 except HidppError:
                     log.info("%s: 応答がありません（スリープ中かもしれません）", md.name)
                     self._mark_inactive(md)
@@ -795,6 +852,20 @@ class Engine:
                 if lost:
                     log.info("%s: 設定が初期化されていたので書き込み直します", md.name)
                     self._schedule(ch.id, md.number, 0.0)
+
+    def _check_device(self, md: ManagedDevice) -> bool:
+        """横取りの設定が消えていれば True。電池の残量も読み直す。応答がなければ HidppError。"""
+        lost = False
+        if md.diverted:
+            cid = min(md.diverted)
+            lost = not (md.device.get_cid_reporting(cid) & hidpp.MapFlag.DIVERTED)
+        else:
+            md.device.ping(timeout=1.0)
+        try:
+            md.battery = md.device.battery()
+        except HidppError:
+            pass
+        return lost
 
     def _mtime(self) -> float:
         try:
@@ -832,6 +903,21 @@ class Engine:
                     self._schedule(ch.id, md.number, 0.0)
 
     def _write_status(self) -> None:
+        """状態ファイルを書く予約をする（ボタンの処理を待たせないよう、イベントを処理し終えてから書く）。"""
+        self._status_dirty = True
+
+    def _flush_status(self) -> None:
+        if self.status_path is None:
+            self._status_dirty = False
+            return
+        if not self._status_dirty or self.clock() - self._status_written < STATUS_MIN_INTERVAL:
+            return
+        self._status_dirty = False
+        self._status_written = self.clock()
+        with self._work("状態ファイルの書き込み"):
+            self._write_status_now()
+
+    def _write_status_now(self) -> None:
         if self.status_path is None:
             return
         devices = []
@@ -889,7 +975,9 @@ class Engine:
         while ev is not None:
             kind = ev[0]
             if kind == "report":
+                self._received_at = ev[3] if len(ev) > 3 else None
                 self.handle_report(ev[1], ev[2])
+                self._received_at = None
             elif kind == "dead":
                 self._drop_channel(ev[1])
             elif kind == "reload":
@@ -904,6 +992,7 @@ class Engine:
                 ev = None
         self._run_scheduled()
         self._run_macros()
+        self._flush_status()
 
     def run(self) -> None:
         log.info("mouse-remap を開始しました（Ctrl+C で終了）")
