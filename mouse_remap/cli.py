@@ -33,7 +33,8 @@ def setup_logging(verbose: bool, to_file: bool = True) -> None:
     root = logging.getLogger()
     root.setLevel(level)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S")
-    if sys.stderr is not None:  # pythonw で起動したときは None
+    # pythonw で起動したときは None。設定画面から常駐を起動したときは、画面には出さない
+    if sys.stderr is not None and not os.environ.get(service.BACKGROUND_ENV):
         h = logging.StreamHandler()
         h.setFormatter(fmt)
         root.addHandler(h)
@@ -41,7 +42,7 @@ def setup_logging(verbose: bool, to_file: bool = True) -> None:
         try:
             config_dir().mkdir(parents=True, exist_ok=True)
             fh = logging.handlers.RotatingFileHandler(
-                config_dir() / "mouse-remap.log", maxBytes=512 * 1024, backupCount=2, encoding="utf-8"
+                service.log_path(), maxBytes=512 * 1024, backupCount=2, encoding="utf-8"
             )
             fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
             root.addHandler(fh)
@@ -103,6 +104,11 @@ def cmd_run(args) -> int:
         return 2
     log.info("設定ファイル: %s", args.config)
     engine.stop_requested = service.consume_stop_request
+    engine.identity = service.identity()
+    try:
+        service.keep_responsive()
+    except Exception as e:  # 失敗しても動作には関係ない
+        log.debug("優先度の設定に失敗: %s", e)
     from .foreground import get_foreground_app
 
     engine.app_provider = get_foreground_app
@@ -284,18 +290,42 @@ def cmd_check(args) -> int:
     return 0
 
 
+def _wait_started(timeout: float = 10.0) -> int:
+    """起動した常駐が、このコピーとして動き出すのを待つ。動かなければ、その理由を出す。"""
+    mine = service.identity()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(0.2)
+        status = service.read_status()
+        if service.is_running() and status is not None and service.running_mismatch(status, mine) is None:
+            break
+    if service.is_running():
+        print("mouse-remap を起動しました（ログ: %s）" % service.log_path())
+        return 0
+    print("mouse-remap を起動できませんでした。")
+    details = service.start_failure_details()
+    if details:
+        print(details)
+    print("ログ: %s\n      %s" % (service.start_log_path(), service.log_path()))
+    return 1
+
+
 def cmd_start(args) -> int:
     if service.is_running():
         print("mouse-remap はすでに起動しています。")
+        mismatch = service.running_mismatch(service.read_status(), service.identity())
+        if mismatch:
+            print(f"注意: {mismatch}。切り替えるには: python -m mouse_remap restart")
         return 0
     service.start_background()
-    for _ in range(25):
-        time.sleep(0.2)
-        if service.is_running():
-            print("mouse-remap を起動しました（ログ: %s）" % (config_dir() / "mouse-remap.log"))
-            return 0
-    print("起動を確認できませんでした。ログを確認してください: %s" % (config_dir() / "mouse-remap.log"))
-    return 1
+    return _wait_started()
+
+
+def cmd_restart(args) -> int:
+    if not service.restart_background():
+        print("動いている mouse-remap を終了できませんでした。")
+        return 1
+    return _wait_started()
 
 
 def cmd_stop(args) -> int:
@@ -317,7 +347,16 @@ def cmd_autostart(args) -> int:
         service.set_autostart(False)
         print("自動起動を解除しました。")
     else:
-        print("自動起動: " + ("オン" if service.autostart_enabled() else "オフ"))
+        registered = service.autostart_command()
+        if registered is None:
+            print("自動起動: オフ")
+        elif service.autostart_blocked():
+            print("自動起動: オフ（Windows のスタートアップの設定でオフになっています。on で戻せます）")
+        else:
+            print("自動起動: オン")
+        if registered is not None and not service.autostart_is_this_copy():
+            print(f"  登録されているのは別の場所の mouse-remap です: {registered}")
+            print("  このフォルダーのものに変えるには: python -m mouse_remap autostart on")
     return 0
 
 
@@ -353,6 +392,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("gui", help="設定画面を開く")
     sub.add_parser("start", help="常駐をバックグラウンドで開始する")
     sub.add_parser("stop", help="常駐を終了する（横取りしたボタンは元に戻る）")
+    sub.add_parser("restart", help="常駐を起動し直す（更新したあとや、別の場所の mouse-remap から切り替えるとき）")
     p = sub.add_parser("autostart", help="ログイン時の自動起動を設定する")
     p.add_argument("state", nargs="?", choices=["on", "off", "status"], default="status")
     p = sub.add_parser("config", help="設定ファイルの場所を表示する（なければ作る）")
@@ -373,6 +413,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "gui": cmd_gui,
         "start": cmd_start,
         "stop": cmd_stop,
+        "restart": cmd_restart,
         "autostart": cmd_autostart,
         "config": cmd_config,
         "check": cmd_check,
@@ -384,6 +425,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     except ImportError as e:
         log.error("必要なライブラリがありません: %s\n  pip install -r requirements.txt を実行してください。", e)
         return 3
+    except Exception:
+        if command != "run":
+            raise
+        # 常駐は画面がないので、黙って止まらないよう必ずログに残す
+        log.exception("常駐が思わぬエラーで止まりました（このログを送ってもらえれば直します）")
+        return 4
 
 
 if __name__ == "__main__":  # pragma: no cover

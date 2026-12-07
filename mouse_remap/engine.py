@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import json
 import logging
 import queue
@@ -10,7 +11,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from . import hidpp
 from .actions import MACRO_STEP_GAP, NATIVE, Action, Macro, MouseButton, Output, Wait
@@ -20,16 +21,24 @@ from .hidpp import Bus, ControlInfo, Device, Feature, HidppError
 
 log = logging.getLogger(__name__)
 
-RECONNECT_DELAY = 1.0  # 再接続の通知からデバイスに設定を書き込むまでの待ち
+RECONNECT_DELAY = 0.2  # 再接続の通知からデバイスに設定を書き込むまでの待ち
+RECONNECT_RETRIES = (0.3, 0.6, 1.2, 2.5, 5.0)  # まだ応答がないときに、もう一度試すまでの待ち
 HEALTH_INTERVAL = 30.0  # 設定が消えていないか確認する間隔
 RESCAN_INTERVAL = 5.0  # 新しいレシーバー/マウスを探す間隔
 SLOT_PROBE_INTERVAL = 60.0  # レシーバーの空きスロットを確認する間隔
 CONFIG_POLL_INTERVAL = 2.0
+FAST_RESCAN_INTERVAL = 1.0  # レシーバーが外れた直後（PC のスリープ復帰など）は、こまめに探す
+FAST_RESCAN_PERIOD = 30.0
 
 
 # 横取りしたボタンが「標準の動作」のときに代わりに送るマウスボタン
 NATIVE_MOUSE_BUTTONS = {0x0050: "left", 0x0051: "right", 0x0052: "middle", 0x0053: "back", 0x0056: "forward"}
 SHIFT_BUTTON = 0x00C4
+# 横取りしたままでも「標準の動作」を代わりに出せるボタン
+EMULATED_NATIVE = frozenset(NATIVE_MOUSE_BUTTONS) | {SHIFT_BUTTON}
+SLOW_PRESS = 0.05  # ボタンを押してから動作するまでにこれ以上かかったら、原因をログに残す
+SLOW_WORK = 0.02  # これ以上かかった処理を覚えておく（遅れた原因として出すため）
+STATUS_MIN_INTERVAL = 1.0  # 状態ファイルを書く間隔の下限
 RECENT_APPS = 20
 MAX_QUEUED_MACROS = 20
 
@@ -100,6 +109,14 @@ class ManagedDevice:
     last_check: float = 0.0
     battery: Optional[Tuple[int, bool]] = None
     error: str = ""
+    # 名前・機能の番号・ボタンの一覧など、マウスが変わらない限り同じ情報を読み終えているか。
+    # スリープからの復帰では読み直さずに使い、横取りの設定だけをすぐ書き込む。
+    info_ok: bool = False
+    thumbwheel_info: Optional[Dict[str, int]] = None
+    # どれかのアプリの割り当てで横取りするボタン（標準の動作を代わりに出せるものだけ）。
+    # アプリを切り替えるたびにマウスへ書き込まなくて済むよう、横取りしたままにする。
+    keep_diverted: Set[int] = field(default_factory=set)
+    wpid: Optional[bytes] = None  # レシーバーが知らせるマウスの種類（入れ替わりの検出用）
 
 
 class ChannelState:
@@ -145,6 +162,10 @@ class Engine:
         self._known_keys: Dict[Tuple, int] = {}
         self._next_id = 1
         self._scheduled: Dict[Tuple[int, int], float] = {}
+        self._retries: Dict[Tuple[int, int], int] = {}  # 応答がなかったときに、あと何回試すか
+        self._rescan_now = threading.Event()
+        self._fast_rescan_until = 0.0  # time.monotonic() の値。この時刻までは FAST_RESCAN_INTERVAL で探す
+        self._open_failed: Set[Tuple] = set()
         self._stop = threading.Event()
         self._config_mtime = self._mtime()
         self._last_config_poll = 0.0
@@ -154,11 +175,17 @@ class Engine:
         self.current_app: Optional[str] = None
         self.recent_apps: List[str] = []  # 最近使ったアプリ（設定画面の「アプリを追加」用）
         self._app_watcher = None
+        self.identity: Dict[str, Any] = {}  # 状態ファイルに書く、この常駐の版や場所（設定画面が見分けるため）
+        self._status_dirty = False
+        self._status_written = float("-inf")
+        self._received_at: Optional[float] = None  # いま処理しているレポートを受け取った時刻（perf_counter）
+        self._slow_work: "collections.deque[Tuple[str, float, float]]" = collections.deque(maxlen=30)
 
     # --- 外部からの操作 ---------------------------------------------------------
 
     def stop(self) -> None:
         self._stop.set()
+        self._rescan_now.set()
         self.events.put(("wake",))
 
     def request_reload(self) -> None:
@@ -169,7 +196,7 @@ class Engine:
     def add_channel(self, channel, is_receiver: bool, label: str, key=None) -> ChannelState:
         cid = self._next_id
         self._next_id += 1
-        bus = Bus(channel.write, lambda r, c=cid: self.events.put(("report", c, r)))
+        bus = Bus(channel.write, lambda r, c=cid: self.events.put(("report", c, r, time.perf_counter())))
         state = ChannelState(cid, channel, bus, is_receiver, label)
         self.channels[cid] = state
         if key is not None:
@@ -208,7 +235,12 @@ class Engine:
 
     def _discovery_loop(self) -> None:
         """新しいレシーバー/マウスを別スレッドで探す（列挙は時間がかかるため）。"""
-        while not self._stop.wait(RESCAN_INTERVAL):
+        while not self._stop.is_set():
+            fast = time.monotonic() < self._fast_rescan_until
+            self._rescan_now.wait(FAST_RESCAN_INTERVAL if fast else RESCAN_INTERVAL)
+            self._rescan_now.clear()
+            if self._stop.is_set():
+                return
             try:
                 infos = self._discover()
             except Exception as e:
@@ -225,8 +257,11 @@ class Engine:
             try:
                 channel = self._open_channel(info)
             except Exception as e:
-                log.warning("%s を開けませんでした: %s", info.label, e)
+                # 復帰の直後などは何度も試すので、ログに残すのは最初の 1 回だけ
+                log.log(logging.DEBUG if info.key in self._open_failed else logging.WARNING, "%s を開けませんでした: %s", info.label, e)
+                self._open_failed.add(info.key)
                 continue
+            self._open_failed.discard(info.key)
             self.add_channel(channel, info.is_receiver, info.label, info.key)
 
     def _drop_channel(self, cid: int) -> None:
@@ -244,14 +279,20 @@ class Engine:
             pass
         log.info("切断: %s", ch.label)
         self._write_status()
+        # PC のスリープ復帰やレシーバーの抜き差しなら、すぐにまた見つかるはずなので、しばらくこまめに探す
+        self._fast_rescan_until = time.monotonic() + FAST_RESCAN_PERIOD
+        self._rescan_now.set()
 
     # --- デバイスの初期化 -------------------------------------------------------
 
-    def _schedule(self, channel_id: int, number: int, delay: float) -> None:
+    def _schedule(self, channel_id: int, number: int, delay: float, retries: int = 0) -> None:
+        """delay 秒後にマウスの設定を書き込む。retries: 応答がなければ、あと何回試すか。"""
         when = self.clock() + delay
         key = (channel_id, number)
         if key not in self._scheduled or self._scheduled[key] > when:
             self._scheduled[key] = when
+        if retries:
+            self._retries[key] = max(retries, self._retries.get(key, 0))
 
     def _run_scheduled(self) -> None:
         now = self.clock()
@@ -260,48 +301,72 @@ class Engine:
             del self._scheduled[key]
             ch = self.channels.get(key[0])
             if ch is not None:
-                self._setup_device(ch, key[1])
+                with self._work("マウスへの設定の書き込み（接続・復帰・設定の保存）"):
+                    self._setup_device(ch, key[1])
 
     def _setup_device(self, ch: ChannelState, number: int) -> None:
+        key = (ch.id, number)
+        retries = self._retries.pop(key, 0)
         md = ch.devices.get(number)
         if md is None:
             md = ManagedDevice(ch.id, number, Device(ch.bus, number))
         dev = md.device
-        dev.reset_cache()
+        if not md.info_ok:
+            dev.reset_cache()
         try:
             major, _minor = dev.ping(timeout=1.0 if ch.is_receiver else 2.0)
         except HidppError:
             if md.active:
                 log.info("%s: オフライン", md.name or f"slot {number}")
             self._mark_inactive(md)
+            if retries:
+                # 起きた直後でまだ答えられないことがあるので、少し待ってもう一度
+                delay = RECONNECT_RETRIES[len(RECONNECT_RETRIES) - retries]
+                self._schedule(ch.id, number, delay, retries - 1)
             if number in ch.devices:
                 self._write_status()
             return
         if major < 2:
             return
         ch.devices[number] = md
+        first = not md.info_ok
         try:
-            md.name = dev.name() if dev.has(Feature.DEVICE_NAME) else f"device {number}"
-            for fid in (Feature.REPROG_CONTROLS_V4, Feature.THUMB_WHEEL, Feature.WIRELESS_DEVICE_STATUS):
-                dev.feature_index(fid)  # イベントの解析に使うので先に調べておく
-            md.controls = dev.controls() if dev.has(Feature.REPROG_CONTROLS_V4) else []
+            if md.info_ok and dev.query_feature_index(Feature.REPROG_CONTROLS_V4) != dev.feature_index(
+                Feature.REPROG_CONTROLS_V4
+            ):
+                md.info_ok = False  # ファームウェアの更新などで中身が変わった
+                dev.reset_cache()
+            if not md.info_ok:
+                self._read_device_info(md)
             md.diverted.clear()
             md.thumbwheel_diverted = False
             self._apply_profile(md)
             md.active = True
+            md.info_ok = True
             md.error = ""
             md.last_check = self.clock()
-            try:
-                md.battery = dev.battery()
-            except HidppError:
-                md.battery = None
+            if first:  # 復帰のたびには読まない（ボタンを早く使えるように。電池は定期的に読む）
+                try:
+                    md.battery = dev.battery()
+                except HidppError:
+                    md.battery = None
             log.info("%s: 設定を適用しました（横取り中のボタン: %s）", md.name, self._diverted_names(md))
         except HidppError as e:
             md.error = str(e)
+            md.info_ok = False
             log.warning("%s: 設定の適用に失敗しました: %s", md.name or f"slot {number}", e)
             self._mark_inactive(md)
             self._schedule(ch.id, number, 5.0)
         self._write_status()
+
+    def _read_device_info(self, md: ManagedDevice) -> None:
+        """マウスが変わらない限り同じ情報（名前・機能の番号・ボタンの一覧）を読む。"""
+        dev = md.device
+        md.name = dev.name() if dev.has(Feature.DEVICE_NAME) else f"device {md.number}"
+        for fid in (Feature.REPROG_CONTROLS_V4, Feature.THUMB_WHEEL, Feature.WIRELESS_DEVICE_STATUS):
+            dev.feature_index(fid)  # イベントの解析に使うので先に調べておく
+        md.controls = dev.controls() if dev.has(Feature.REPROG_CONTROLS_V4) else []
+        md.thumbwheel_info = dev.thumbwheel_info()
 
     def _diverted_names(self, md: ManagedDevice) -> str:
         names = [cid_key(c) for c in sorted(md.diverted)]
@@ -316,6 +381,7 @@ class Engine:
         md.profile = self.config.profile_for(md.name, self.current_app)
         md.pending_divert = False
         self._release_all(md)
+        md.keep_diverted = self._diverted_somewhere(md)
 
         controls = {c.cid: c for c in md.controls}
         for cid, binding in md.profile.buttons.items():
@@ -325,7 +391,7 @@ class Engine:
                 log.warning("%s: %s はジェスチャーに対応していません", md.name, cid_label(cid))
 
         # サムホイール（向きは共通の設定だけ）
-        info = dev.thumbwheel_info()
+        info = md.thumbwheel_info
         md.has_thumbwheel = info is not None
         md.thumbwheel_invert = bool(base.thumbwheel.invert)
         if info is not None and info["diverted_res"]:
@@ -370,6 +436,15 @@ class Engine:
                 dpi = min(choices, key=lambda v: abs(v - profile.dpi))
             dev.set_dpi(dpi)
 
+    def _diverted_somewhere(self, md: ManagedDevice) -> Set[int]:
+        """共通やどれかのアプリの割り当てで横取りする、標準の動作を代わりに出せるボタン。"""
+        cids: Set[int] = set()
+        for app in [None] + self.config.app_names():
+            for cid, binding in self.config.profile_for(md.name, app).buttons.items():
+                if binding.diverted and cid in EMULATED_NATIVE:
+                    cids.add(cid)
+        return cids
+
     def _desired_diversion(self, md: ManagedDevice) -> Tuple[Dict[int, bool], bool]:
         """いまの割り当てで横取りが必要なボタン（→ raw XY も必要か）と、サムホイールを横取りするか。"""
         wanted: Dict[int, bool] = {}
@@ -385,6 +460,8 @@ class Engine:
             binding = profile.buttons.get(c.cid) if profile else None
             if binding is not None and binding.diverted:
                 wanted[c.cid] = binding.has_gestures and c.raw_xy
+            elif c.cid in md.keep_diverted:
+                wanted[c.cid] = False  # このアプリでは標準の動作。押されたら代わりに出す
         thumb = md.has_thumbwheel and (self.monitor is not None or bool(profile and profile.thumbwheel.divert))
         return wanted, thumb
 
@@ -440,9 +517,39 @@ class Engine:
         self.recent_apps.insert(0, name)
         del self.recent_apps[RECENT_APPS:]
 
+    # --- 反応の遅れの記録 ---------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _work(self, label: str):
+        """時間のかかった処理を覚えておく（ボタンの反応が遅れたときに、原因としてログに出す）。"""
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            end = time.perf_counter()
+            if end - start >= SLOW_WORK:
+                self._slow_work.append((label, start, end))
+
+    def _note_press_delay(self, md: ManagedDevice, cids: List[int]) -> None:
+        if self._received_at is None:
+            return
+        now = time.perf_counter()
+        delay = now - self._received_at
+        if delay < SLOW_PRESS:
+            return
+        causes = [f"{label} {round((end - start) * 1000)} ms" for label, start, end in self._slow_work if end > self._received_at - 0.5]
+        log.info(
+            "%s: %s を押してから動作するまで %d ms かかりました（%s）",
+            md.name,
+            ", ".join(cid_key(c) for c in cids),
+            round(delay * 1000),
+            "その間の処理: " + "、".join(causes) if causes else "原因になる処理は見つかりません。PC が忙しかったのかもしれません",
+        )
+
     def _try_sync(self, md: ManagedDevice) -> None:
         try:
-            self._sync_diversion(md)
+            with self._work("アプリ切り替えでのマウスへの書き込み"):
+                self._sync_diversion(md)
         except HidppError as e:
             log.info("%s: 割り当ての切り替えに失敗しました（次の接続時に設定します）: %s", md.name, e)
             self._mark_inactive(md)
@@ -453,7 +560,8 @@ class Engine:
         if self.app_provider is None or self.monitor is not None:
             return
         try:
-            name = self.app_provider()
+            with self._work("前面のアプリの確認"):
+                name = self.app_provider()
         except Exception:
             return
         if name and name != self.current_app:
@@ -503,7 +611,7 @@ class Engine:
             md = ch.devices.get(hidpp.RECEIVER_INDEX)
         if md is None:
             if ch.is_receiver and 1 <= number <= 6 and r[0] == hidpp.LONG_ID:
-                self._schedule(ch.id, number, RECONNECT_DELAY)
+                self._schedule(ch.id, number, RECONNECT_DELAY, len(RECONNECT_RETRIES))
             return
         if r[3] & 0x0F != 0:
             return  # 自分（または他のソフト）の要求への応答
@@ -514,7 +622,7 @@ class Engine:
             if len(params) > 1 and params[1] == 1:
                 log.info("%s: 再接続しました", md.name)
                 self._mark_inactive(md)
-                self._schedule(ch.id, md.number, RECONNECT_DELAY)
+                self._schedule(ch.id, md.number, RECONNECT_DELAY, len(RECONNECT_RETRIES))
             return
         if not md.active:
             if feature in (Feature.REPROG_CONTROLS_V4, Feature.THUMB_WHEEL):
@@ -533,8 +641,13 @@ class Engine:
             return
         md = ch.devices.get(number)
         connected = r[2] == 0x41 and not (r[4] & 0x40)
+        if md is not None:
+            wpid = bytes(r[5:7]) if r[2] == 0x41 and len(r) >= 7 else None
+            if r[2] == 0x40 or wpid != md.wpid:
+                md.info_ok = False  # 別のマウスかもしれないので、次は全部読み直す
+            md.wpid = wpid
         if connected:
-            self._schedule(ch.id, number, RECONNECT_DELAY)
+            self._schedule(ch.id, number, RECONNECT_DELAY, len(RECONNECT_RETRIES))
         elif md is not None:
             if md.active:
                 log.info("%s: 切断されました", md.name)
@@ -550,6 +663,8 @@ class Engine:
             self._refresh_app()
         for cid in new:
             self._button_down(md, cid)
+        if new:
+            self._note_press_delay(md, new)
         for cid in [c for c in md.pressed if c not in now]:
             self._button_up(md, cid)
         md.pressed = now
@@ -607,8 +722,13 @@ class Engine:
         g = md.gesture
         if g is not None and g.cid == cid:
             md.gesture = None
-            if not g.fired and g.binding is not None and g.binding.click is not NATIVE:
-                self._do(g.binding.click.trigger)
+            if not g.fired and g.binding is not None:
+                if g.binding.click is not NATIVE:
+                    self._do(g.binding.click.trigger)
+                elif cid in NATIVE_MOUSE_BUTTONS:  # ジェスチャーだけ割り当てたボタンの、ふつうのクリック
+                    self._do(MouseButton(NATIVE_MOUSE_BUTTONS[cid]).trigger)
+                elif cid == SHIFT_BUTTON:
+                    self._toggle_ratchet(md)
 
     def _on_raw_xy(self, md: ManagedDevice, dx: int, dy: int) -> None:
         g = md.gesture
@@ -658,7 +778,8 @@ class Engine:
 
     def _do(self, fn: Callable[[Output], None]) -> None:
         try:
-            fn(self._action_output)
+            with self._work("キー操作・マウス操作の送信"):
+                fn(self._action_output)
         except Exception as e:
             log.warning("動作の実行に失敗しました: %s", e)
 
@@ -721,16 +842,8 @@ class Engine:
                 if md.pressed or md.gesture:
                     continue
                 try:
-                    lost = False
-                    if md.diverted:
-                        cid = min(md.diverted)
-                        lost = not (md.device.get_cid_reporting(cid) & hidpp.MapFlag.DIVERTED)
-                    else:
-                        md.device.ping(timeout=1.0)
-                    try:
-                        md.battery = md.device.battery()
-                    except HidppError:
-                        pass
+                    with self._work("定期確認（設定が消えていないか・電池）"):
+                        lost = self._check_device(md)
                 except HidppError:
                     log.info("%s: 応答がありません（スリープ中かもしれません）", md.name)
                     self._mark_inactive(md)
@@ -739,6 +852,20 @@ class Engine:
                 if lost:
                     log.info("%s: 設定が初期化されていたので書き込み直します", md.name)
                     self._schedule(ch.id, md.number, 0.0)
+
+    def _check_device(self, md: ManagedDevice) -> bool:
+        """横取りの設定が消えていれば True。電池の残量も読み直す。応答がなければ HidppError。"""
+        lost = False
+        if md.diverted:
+            cid = min(md.diverted)
+            lost = not (md.device.get_cid_reporting(cid) & hidpp.MapFlag.DIVERTED)
+        else:
+            md.device.ping(timeout=1.0)
+        try:
+            md.battery = md.device.battery()
+        except HidppError:
+            pass
+        return lost
 
     def _mtime(self) -> float:
         try:
@@ -776,6 +903,21 @@ class Engine:
                     self._schedule(ch.id, md.number, 0.0)
 
     def _write_status(self) -> None:
+        """状態ファイルを書く予約をする（ボタンの処理を待たせないよう、イベントを処理し終えてから書く）。"""
+        self._status_dirty = True
+
+    def _flush_status(self) -> None:
+        if self.status_path is None:
+            self._status_dirty = False
+            return
+        if not self._status_dirty or self.clock() - self._status_written < STATUS_MIN_INTERVAL:
+            return
+        self._status_dirty = False
+        self._status_written = self.clock()
+        with self._work("状態ファイルの書き込み"):
+            self._write_status_now()
+
+    def _write_status_now(self) -> None:
         if self.status_path is None:
             return
         devices = []
@@ -810,6 +952,7 @@ class Engine:
             tmp = self.status_path.with_suffix(".tmp")
             status = {
                 "updated": time.time(),
+                "process": self.identity,
                 "app": self.current_app,
                 "app_settings": self.config.matching_app("", self.current_app),
                 "recent_apps": self.recent_apps,
@@ -832,7 +975,9 @@ class Engine:
         while ev is not None:
             kind = ev[0]
             if kind == "report":
+                self._received_at = ev[3] if len(ev) > 3 else None
                 self.handle_report(ev[1], ev[2])
+                self._received_at = None
             elif kind == "dead":
                 self._drop_channel(ev[1])
             elif kind == "reload":
@@ -847,6 +992,7 @@ class Engine:
                 ev = None
         self._run_scheduled()
         self._run_macros()
+        self._flush_status()
 
     def run(self) -> None:
         log.info("mouse-remap を開始しました（Ctrl+C で終了）")
@@ -862,6 +1008,7 @@ class Engine:
             self._app_watcher = AppWatcher(self.app_provider, lambda name: self.events.put(("app", name)))
             self._app_watcher.start()
         self._rescan()
+        self._write_status()  # マウスが見つからなくても、動いていることを設定画面に知らせる
         if self._discover is not None:
             threading.Thread(target=self._discovery_loop, daemon=True).start()
         try:

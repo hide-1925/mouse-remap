@@ -130,9 +130,8 @@ def _parse_button(name: str, value: Any, mac: bool, macros: Optional[Dict[str, A
                 binding.click = action
             elif action is not NATIVE:
                 binding.gestures[key] = action
-        # ジェスチャーを使うボタンは必ず横取りするので、クリックが native なら何もしない
-        if binding.gestures and binding.click is NATIVE:
-            binding.click = actions.NoAction()
+        # ジェスチャーを使うボタンは必ず横取りする。クリックが native なら、動かさずに離したときに
+        # マウス本来のクリック（戻る・進む・ホイール押し込みなど）を代わりに送る
     else:
         binding.click = _parse_action(value, f"buttons.{name}", mac, macros)
     return binding

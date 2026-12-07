@@ -178,12 +178,68 @@ def is_candidate_app(name: str, exclude: Iterable[str] = ()) -> bool:
 
 
 def read_status_data() -> Optional[Dict[str, Any]]:
-    path = config_dir() / "status.json"
+    return service.read_status()
+
+
+AUTOSTART_LABEL = "サインイン時に自動で開始（スタートアップ）" if sys.platform.startswith("win") else "ログイン時に自動で開始"
+
+
+def _gui_state_path() -> Path:
+    return config_dir() / "gui-state.json"
+
+
+def load_gui_state() -> Dict[str, Any]:
     try:
-        data = json.loads(path.read_text("utf-8"))
+        data = json.loads(_gui_state_path().read_text("utf-8"))
     except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_gui_state(**values: Any) -> None:
+    state = load_gui_state()
+    state.update(values)
+    try:
+        _gui_state_path().parent.mkdir(parents=True, exist_ok=True)
+        _gui_state_path().write_text(json.dumps(state, ensure_ascii=False), "utf-8")
+    except OSError:
+        pass
+
+
+def status_message(status: Optional[Dict[str, Any]], alive: bool, mismatch: Optional[str]) -> str:
+    """設定画面のいちばん上に出す、常駐の状態。"""
+    if not alive:
+        return "⚠ 常駐プログラムが動いていません。「常駐を開始」を押すと割り当てが有効になります。"
+    if mismatch:
+        return f"⚠ {mismatch}。「常駐を再起動」を押すと、この画面と同じ mouse-remap に切り替わります。"
+    devs = (status or {}).get("devices") or []
+    if not devs:
+        return "起動中：マウスが見つかりません（マウスを動かして起こしてください）"
+    parts = []
+    for d in devs:
+        state = "接続中" if d.get("active") else "スリープ/切断"
+        bat = f"・電池 {d['battery']}%" if d.get("battery") is not None else ""
+        parts.append(f"{d.get('name')}（{state}{bat}）")
+    return "起動中：" + " / ".join(parts)
+
+
+WARNING_COLOR = "#c42b1c"
+START_TIMEOUT = 10.0  # 常駐を開始してから、動き出すのを待つ秒数
+
+
+def start_failure_message() -> str:
+    """常駐を開始できなかったときのダイアログの文。"""
+    details = service.start_failure_details()
+    lines = ["mouse-remap の常駐が動き出しませんでした。"]
+    if details:
+        lines += ["", "記録されていた内容:", details]
+    lines += [
+        "",
+        "次のファイルを送ってもらえれば原因を調べられます:",
+        f"  {service.start_log_path()}",
+        f"  {service.log_path()}",
+    ]
+    return "\n".join(lines)
 
 
 def read_status() -> Tuple[List[Dict[str, Any]], bool]:
@@ -277,58 +333,114 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
 
     # --- 状態表示 ---
     status_var = tk.StringVar()
+    mine = service.identity()  # この設定画面と同じコピーの常駐か見分けるため
+    try:
+        if service.sync_autostart():
+            notice = notice or "自動起動を、この mouse-remap（このフォルダー）で起動するように直しました。"
+    except OSError:
+        pass
+
+    def current_mismatch() -> Optional[str]:
+        if not service.is_running():
+            return None
+        return service.running_mismatch(read_status_data(), mine)
 
     def refresh_status(reschedule: bool = True) -> None:
-        devs, alive = read_status()
-        alive = alive and service.is_running()
-        if not alive:
-            status_var.set("⚠ 常駐プログラムが動いていません。「常駐を開始」を押すと割り当てが有効になります。")
-        elif not devs:
-            status_var.set("起動中：マウスが見つかりません（マウスを動かして起こしてください）")
-        else:
-            parts = []
-            for d in devs:
-                state = "接続中" if d.get("active") else "スリープ/切断"
-                bat = f"・電池 {d['battery']}%" if d.get("battery") is not None else ""
-                parts.append(f"{d.get('name')}（{state}{bat}）")
-            status_var.set("起動中：" + " / ".join(parts))
+        status = read_status_data()
+        alive = status is not None and service.is_running()
+        mismatch = service.running_mismatch(status, mine) if alive else None
+        show_status(status_message(status, alive, mismatch))
         if reschedule:
             root.after(3000, refresh_status)
 
+    def show_status(text: str) -> None:
+        status_var.set(text)
+        status_label.configure(foreground=WARNING_COLOR if text.startswith("⚠") else "")
+
     top = ttk.Frame(root, padding=(10, 8))
     top.pack(fill="x")
-    ttk.Label(top, textvariable=status_var, wraplength=820).pack(anchor="w")
+    status_label = ttk.Label(top, textvariable=status_var, wraplength=820)
+    status_label.pack(anchor="w")
     service_row = ttk.Frame(top)
     service_row.pack(fill="x", pady=(6, 0))
 
+    autostart_var = tk.BooleanVar(value=service.autostart_enabled())
+
+    def ask_autostart() -> None:
+        """初めて常駐を開始したときに 1 回だけ、自動起動にするか聞く。"""
+        if autostart_var.get() or load_gui_state().get("autostart_asked"):
+            return
+        save_gui_state(autostart_asked=True)
+        when = "Windows にサインインしたとき" if sys.platform.startswith("win") else "ログインしたとき"
+        if messagebox.askyesno(
+            "自動で開始",
+            f"{when}も、自動で常駐を開始しますか？\n（あとから「{AUTOSTART_LABEL}」のチェックで変えられます）",
+            parent=root,
+        ):
+            autostart_var.set(True)
+            toggle_autostart()
+
+    def watch_start(deadline: float, then=None) -> None:
+        """起動した常駐が、この画面と同じコピーとして動き出したか確かめる。だめなら理由を見せる。"""
+        status = read_status_data()
+        if service.is_running() and status is not None and service.running_mismatch(status, mine) is None:
+            refresh_status(reschedule=False)
+            if then:
+                then()
+            return
+        if time.monotonic() < deadline:
+            root.after(500, lambda: watch_start(deadline, then))
+            return
+        refresh_status(reschedule=False)
+        if service.is_running():
+            return  # 動いてはいる（状態ファイルを書けない、など）。表示は上の状態欄に任せる
+        messagebox.showerror("常駐を開始できませんでした", start_failure_message(), parent=root)
+
     def start_service() -> None:
-        if not service.is_running():
-            try:
-                service.start_background()
-            except OSError as e:
-                messagebox.showerror("起動できません", str(e))
+        try:
+            if current_mismatch():
+                restart_service()
                 return
-        root.after(1500, lambda: refresh_status(reschedule=False))
+            if service.is_running():
+                refresh_status(reschedule=False)
+                return
+            service.start_background()
+        except OSError as e:
+            messagebox.showerror("起動できません", str(e))
+            return
+        show_status("常駐を開始しています…")
+        root.after(500, lambda: watch_start(time.monotonic() + START_TIMEOUT, ask_autostart))
+
+    def restart_service() -> None:
+        try:
+            if not service.restart_background():
+                messagebox.showwarning("再起動", "動いている mouse-remap を終了できませんでした。")
+                return
+        except OSError as e:
+            messagebox.showerror("起動できません", str(e))
+            return
+        show_status("常駐を起動し直しています…")
+        root.after(500, lambda: watch_start(time.monotonic() + START_TIMEOUT))
 
     def stop_service() -> None:
         if service.is_running() and not service.request_stop():
             messagebox.showwarning("停止", "終了を確認できませんでした。")
         refresh_status(reschedule=False)
 
-    autostart_var = tk.BooleanVar(value=service.autostart_enabled())
-
     def toggle_autostart() -> None:
+        save_gui_state(autostart_asked=True)
         try:
             service.set_autostart(bool(autostart_var.get()))
         except OSError as e:
             messagebox.showerror("自動起動", str(e))
-            autostart_var.set(service.autostart_enabled())
+        autostart_var.set(service.autostart_enabled())
 
     ttk.Button(service_row, text="常駐を開始", command=start_service).pack(side="left")
     ttk.Button(service_row, text="常駐を停止", command=stop_service).pack(side="left", padx=6)
-    ttk.Checkbutton(
-        service_row, text="ログイン時に自動で開始", variable=autostart_var, command=toggle_autostart
-    ).pack(side="left", padx=12)
+    ttk.Button(service_row, text="常駐を再起動", command=restart_service).pack(side="left")
+    ttk.Checkbutton(service_row, text=AUTOSTART_LABEL, variable=autostart_var, command=toggle_autostart).pack(
+        side="left", padx=12
+    )
     refresh_status()
 
     # --- 前面のアプリの見張り（「アプリを追加」で、使っているアプリを自動で読み込むため） ---
