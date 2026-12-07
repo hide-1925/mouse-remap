@@ -6,6 +6,7 @@ import argparse
 import logging
 import logging.handlers
 import os
+import queue
 import signal
 import subprocess
 import sys
@@ -42,12 +43,35 @@ def setup_logging(verbose: bool, to_file: bool = True) -> None:
         try:
             config_dir().mkdir(parents=True, exist_ok=True)
             fh = logging.handlers.RotatingFileHandler(
-                service.log_path(), maxBytes=512 * 1024, backupCount=2, encoding="utf-8"
+                service.log_path(), maxBytes=1024 * 1024, backupCount=2, encoding="utf-8"
             )
-            fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-            root.addHandler(fh)
         except OSError:
-            pass
+            return
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        # ファイルへの書き込みは別スレッドで。ボタンの処理がディスクの書き込み（ウイルス対策ソフトの検査など）を待たないように
+        global _log_listener
+        q: "queue.SimpleQueue[logging.LogRecord]" = queue.SimpleQueue()
+        _log_listener = logging.handlers.QueueListener(q, fh)
+        _log_listener.start()
+        root.addHandler(logging.handlers.QueueHandler(q))
+
+
+_log_listener: Optional[logging.handlers.QueueListener] = None
+
+
+def stop_logging() -> None:
+    """ログをファイルに書き終えてから戻る。"""
+    global _log_listener
+    if _log_listener is None:
+        return
+    root = logging.getLogger()
+    for h in root.handlers[:]:
+        if isinstance(h, logging.handlers.QueueHandler) and h.queue is _log_listener.queue:
+            root.removeHandler(h)
+    _log_listener.stop()
+    for h in _log_listener.handlers:
+        h.close()
+    _log_listener = None
 
 
 def _open_engine(config_path: Path, status: bool = True):
@@ -431,6 +455,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         # 常駐は画面がないので、黙って止まらないよう必ずログに残す
         log.exception("常駐が思わぬエラーで止まりました（このログを送ってもらえれば直します）")
         return 4
+    finally:
+        stop_logging()
 
 
 if __name__ == "__main__":  # pragma: no cover

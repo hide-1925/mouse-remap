@@ -782,6 +782,51 @@ class PerAppTest(unittest.TestCase):
             self.assertEqual(status["recent_apps"][:2], ["excel.exe", "chrome.exe"])
 
 
+class PressLogTest(unittest.TestCase):
+    """押したボタンで何をしたかがログに残る（「反応しない」ときに、届いていたかを見るため）。"""
+
+    def press(self, eng, ch, *steps):
+        with self.assertLogs("mouse_remap.engine", "INFO") as logs:
+            for step in steps:
+                step()
+                eng.step(0)
+        return [line.split(":", 2)[2] for line in logs.output]
+
+    def test_key_action_and_profile(self):
+        eng, ch, mouse, out = make_app("msedge.exe")
+        lines = self.press(eng, ch, lambda: ch.buttons(1, 0x0053), lambda: ch.buttons(1))
+        self.assertEqual(lines, ["MX Master 3S: back → ctrl+c [共通（msedge.exe） の割り当て]"])
+        eng.set_app("EXCEL.EXE")
+        lines = self.press(eng, ch, lambda: ch.buttons(1, 0x0053), lambda: ch.buttons(1))
+        self.assertEqual(lines, ["MX Master 3S: back → undo [EXCEL.EXE 用 の割り当て]"])
+
+    def test_native_button(self):
+        eng, ch, mouse, out = make_app("notepad.exe")
+        lines = self.press(eng, ch, lambda: ch.buttons(1, 0x0053), lambda: ch.buttons(1))
+        self.assertEqual(lines, ["MX Master 3S: back → 標準の動作（mouse:back） [notepad.exe 用 の割り当て]"])
+
+    def test_gesture_direction_without_action(self):
+        eng, ch, mouse, out = make_app()
+        lines = self.press(
+            eng, ch, lambda: ch.buttons(1, 0x00C3), lambda: ch.raw_xy(1, -60, 4), lambda: ch.buttons(1)
+        )
+        self.assertEqual(
+            lines, ["MX Master 3S: gesture を押しながら左へ動かした（移動 x=-60, y=+4）→ 何もしない（この向きの割り当てなし） [共通 の割り当て]"]
+        )
+        self.assertEqual(out.take(), [])
+
+    def test_gesture_click_shows_movement(self):
+        eng, ch, mouse, out = make_app()
+        lines = self.press(eng, ch, lambda: ch.buttons(1, 0x00C3), lambda: ch.raw_xy(1, 12, -3), lambda: ch.buttons(1))
+        self.assertEqual(lines, ["MX Master 3S: gesture をクリック（移動 x=+12, y=-3）→ task_view [共通 の割り当て]"])
+
+    def test_switch_to_common_names_the_app(self):
+        eng, ch, mouse, out = make_app("EXCEL.EXE")
+        with self.assertLogs("mouse_remap.engine", "INFO") as logs:
+            eng.set_app("msedge.exe")
+        self.assertIn("共通（msedge.exe） の割り当てに切り替えました", logs.output[0])
+
+
 class PressDelayLogTest(unittest.TestCase):
     def _press_received_earlier(self, eng, ch, seconds):
         ch.buttons(2, 0x0053)
@@ -795,15 +840,18 @@ class PressDelayLogTest(unittest.TestCase):
         self._press_received_earlier(eng, ch, 0.2)
         with self.assertLogs("mouse_remap.engine", "INFO") as logs:
             eng.step(0)
-        self.assertIn("back を押してから動作するまで", logs.output[0])
-        self.assertIn("アプリ切り替えでのマウスへの書き込み 130 ms", logs.output[0])
+        slow = [line for line in logs.output if "を押してから動作するまで" in line]
+        self.assertEqual(len(slow), 1)
+        self.assertIn("back を押してから動作するまで", slow[0])
+        self.assertIn("アプリ切り替えでのマウスへの書き込み 130 ms", slow[0])
         self.assertEqual(out.take()[:2], [("down", "ctrl"), ("down", "char:c")])
 
     def test_quick_press_is_not_logged(self):
         eng, ch, mouse, out, clock = make()
         ch.buttons(2, 0x0053)
-        with self.assertNoLogs("mouse_remap.engine", "INFO"):
+        with self.assertLogs("mouse_remap.engine", "INFO") as logs:
             eng.step(0)
+        self.assertFalse([line for line in logs.output if "を押してから動作するまで" in line])
 
 
 class ForegroundCacheTest(unittest.TestCase):
