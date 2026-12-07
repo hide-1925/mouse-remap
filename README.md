@@ -54,6 +54,8 @@ GitHub の Actions タブ → 最新の `test-and-build` → Artifacts の **mou
 ## インストール（Mac）
 
 1. `mac_setup.command` をダブルクリックします（ライブラリが入り、設定画面が開きます）。
+   Python を使わない場合は、GitHub の Actions の Artifacts から **mouse-remap-macos**（`mouse-remap-app.zip`）を
+   ダウンロードして展開します。署名のないアプリなので、初回は右クリック →「開く」で起動してください。
 2. 初回はキー操作を送るための許可が必要です。
    **システム設定 → プライバシーとセキュリティ** の **「アクセシビリティ」** と **「入力監視」** で、
    使っているターミナル（または Python）を許可してください。
