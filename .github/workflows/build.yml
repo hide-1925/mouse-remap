@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+env:
+  PYTHONUTF8: "1"
+
 jobs:
   test:
     strategy:
@@ -38,6 +41,19 @@ jobs:
           missing = sorted(n for n in names if not n.startswith("char:") and not hasattr(out._keyboard.Key, n))
           print("buttons:", sorted(out._buttons))
           print("keys missing on this OS:", missing)
+          out.key_down("shift"); out.key_up("shift")  # 実際に送れるか
+          print("key send ok")
+          PY
+      - name: macOS hidapi can be opened non-exclusively
+        if: runner.os == 'macOS'
+        run: |
+          python - <<'PY'
+          import ctypes, hid
+          lib = ctypes.CDLL(hid.__file__)
+          lib.hid_darwin_set_open_exclusive(0)
+          lib.hid_darwin_get_open_exclusive.restype = ctypes.c_int
+          assert lib.hid_darwin_get_open_exclusive() == 0
+          print("non-exclusive ok")
           PY
       - name: Start / stop / autostart
         if: runner.os != 'Linux'

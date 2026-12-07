@@ -277,7 +277,18 @@ def cmd_gui(args) -> int:
     return run_gui(args.config)
 
 
+def _safe_stdio() -> None:
+    """表示できない文字があっても落ちないようにする（英語版 Windows でリダイレクトした場合など）。"""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    _safe_stdio()
     parser = argparse.ArgumentParser(
         prog="mouse_remap",
         description="Logitech MX Master などのボタン割り当てツール（Logi Options+ の代わり）",

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import sys
 import threading
@@ -27,6 +28,7 @@ RECEIVER_NAMES = {
 }
 
 
+@functools.lru_cache(maxsize=None)
 def _import_hid():
     if sys.platform.startswith("linux"):
         try:
