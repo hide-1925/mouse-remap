@@ -188,9 +188,9 @@ class FakeChannel:
     def thumbwheel(self, number: int, rotation: int, status: int = 2) -> None:
         self.mouse_event(number, 0x2150, 0, struct.pack(">hHB", rotation, 0, status))
 
-    def connection(self, number: int, connected: bool) -> None:
+    def connection(self, number: int, connected: bool, wpid: bytes = b"\x34\x40") -> None:
         flags = 0x00 if connected else 0x40
-        self.emit(bytes([SHORT, number, 0x41, 0x10, flags, 0x34, 0x40]))
+        self.emit(bytes([SHORT, number, 0x41, 0x10, flags]) + wpid)
 
 
 class RecordingOutput(Output):

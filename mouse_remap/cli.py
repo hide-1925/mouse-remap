@@ -103,6 +103,11 @@ def cmd_run(args) -> int:
         return 2
     log.info("設定ファイル: %s", args.config)
     engine.stop_requested = service.consume_stop_request
+    engine.identity = service.identity()
+    try:
+        service.keep_responsive()
+    except Exception as e:  # 失敗しても動作には関係ない
+        log.debug("優先度の設定に失敗: %s", e)
     from .foreground import get_foreground_app
 
     engine.app_provider = get_foreground_app
@@ -284,11 +289,7 @@ def cmd_check(args) -> int:
     return 0
 
 
-def cmd_start(args) -> int:
-    if service.is_running():
-        print("mouse-remap はすでに起動しています。")
-        return 0
-    service.start_background()
+def _wait_started() -> int:
     for _ in range(25):
         time.sleep(0.2)
         if service.is_running():
@@ -296,6 +297,24 @@ def cmd_start(args) -> int:
             return 0
     print("起動を確認できませんでした。ログを確認してください: %s" % (config_dir() / "mouse-remap.log"))
     return 1
+
+
+def cmd_start(args) -> int:
+    if service.is_running():
+        print("mouse-remap はすでに起動しています。")
+        mismatch = service.running_mismatch(service.read_status(), service.identity())
+        if mismatch:
+            print(f"注意: {mismatch}。切り替えるには: python -m mouse_remap restart")
+        return 0
+    service.start_background()
+    return _wait_started()
+
+
+def cmd_restart(args) -> int:
+    if not service.restart_background():
+        print("動いている mouse-remap を終了できませんでした。")
+        return 1
+    return _wait_started()
 
 
 def cmd_stop(args) -> int:
@@ -317,7 +336,16 @@ def cmd_autostart(args) -> int:
         service.set_autostart(False)
         print("自動起動を解除しました。")
     else:
-        print("自動起動: " + ("オン" if service.autostart_enabled() else "オフ"))
+        registered = service.autostart_command()
+        if registered is None:
+            print("自動起動: オフ")
+        elif service.autostart_blocked():
+            print("自動起動: オフ（Windows のスタートアップの設定でオフになっています。on で戻せます）")
+        else:
+            print("自動起動: オン")
+        if registered is not None and not service.autostart_is_this_copy():
+            print(f"  登録されているのは別の場所の mouse-remap です: {registered}")
+            print("  このフォルダーのものに変えるには: python -m mouse_remap autostart on")
     return 0
 
 
@@ -353,6 +381,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("gui", help="設定画面を開く")
     sub.add_parser("start", help="常駐をバックグラウンドで開始する")
     sub.add_parser("stop", help="常駐を終了する（横取りしたボタンは元に戻る）")
+    sub.add_parser("restart", help="常駐を起動し直す（更新したあとや、別の場所の mouse-remap から切り替えるとき）")
     p = sub.add_parser("autostart", help="ログイン時の自動起動を設定する")
     p.add_argument("state", nargs="?", choices=["on", "off", "status"], default="status")
     p = sub.add_parser("config", help="設定ファイルの場所を表示する（なければ作る）")
@@ -373,6 +402,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "gui": cmd_gui,
         "start": cmd_start,
         "stop": cmd_stop,
+        "restart": cmd_restart,
         "autostart": cmd_autostart,
         "config": cmd_config,
         "check": cmd_check,

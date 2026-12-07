@@ -244,6 +244,98 @@ class ReconnectTest(unittest.TestCase):
         self.assertTrue(eng.channels[1].devices[2].active)
         self.assertEqual(mouse.reporting[0x00C3], 0x11)
 
+    def _sleep_and_wake(self, eng, ch, mouse, clock, wpid=b"\x34\x40"):
+        ch.online[2] = False
+        ch.connection(2, False, wpid)
+        eng.step(0)
+        mouse.reset_runtime_config()
+        ch.online[2] = True
+        mouse.requests.clear()
+        ch.connection(2, True, wpid)
+        eng.step(0)
+        clock.advance(engine_mod.RECONNECT_DELAY)
+        eng.step(0)
+
+    def test_wake_reuses_what_was_read_before(self):
+        eng, ch, mouse, out, clock = make()
+        self._sleep_and_wake(eng, ch, mouse, clock)  # 最初の通知でマウスの種類を覚える（全部読み直す）
+        self._sleep_and_wake(eng, ch, mouse, clock)
+        md = eng.channels[1].devices[2]
+        self.assertTrue(md.active)
+        self.assertEqual(mouse.reporting[0x00C3], 0x11)
+        # 名前やボタンの一覧は読み直さない（復帰してすぐボタンを使えるように）
+        get_info = [r for r in mouse.requests if r[2] == C1B04(mouse) and r[3] >> 4 == 1]
+        self.assertEqual(get_info, [])
+        self.assertFalse([r for r in mouse.requests if r[2] == mouse.index_of(0x0005)])
+        self.assertLess(len(mouse.requests), 20)
+
+    def test_other_mouse_in_same_slot_is_read_again(self):
+        eng, ch, mouse, out, clock = make()
+        self._sleep_and_wake(eng, ch, mouse, clock)
+        ch.devices[2] = other = FakeMouse("MX Master 4")
+        self._sleep_and_wake(eng, ch, other, clock, wpid=b"\x99\x40")
+        self.assertEqual(eng.channels[1].devices[2].name, "MX Master 4")
+
+    def test_changed_feature_table_is_read_again(self):
+        eng, ch, mouse, out, clock = make()
+        self._sleep_and_wake(eng, ch, mouse, clock)
+        # ファームウェアの更新で機能の番号が変わった
+        mouse.features[0x1B04], mouse.features[0x2201] = mouse.features[0x2201], mouse.features[0x1B04]
+        self._sleep_and_wake(eng, ch, mouse, clock)
+        md = eng.channels[1].devices[2]
+        self.assertTrue(md.active)
+        self.assertEqual(md.device.feature_index(0x1B04), mouse.index_of(0x1B04))
+        self.assertEqual(mouse.reporting[0x00C3], 0x11)
+
+    def test_wake_retries_until_mouse_answers(self):
+        eng, ch, mouse, out, clock = make()
+        ch.online[2] = False
+        ch.connection(2, False)
+        eng.step(0)
+        mouse.reset_runtime_config()
+        ch.connection(2, True)  # 通知は来たが、まだ応答できない
+        eng.step(0)
+        clock.advance(engine_mod.RECONNECT_DELAY)
+        eng.step(0)
+        self.assertFalse(eng.channels[1].devices[2].active)
+        ch.online[2] = True
+        clock.advance(engine_mod.RECONNECT_RETRIES[0])
+        eng.step(0)
+        self.assertTrue(eng.channels[1].devices[2].active)
+        self.assertEqual(mouse.reporting[0x00C3], 0x11)
+
+    def test_wake_gives_up_after_retries(self):
+        eng, ch, mouse, out, clock = make()
+        ch.online[2] = False
+        ch.connection(2, True)
+        for _ in range(len(engine_mod.RECONNECT_RETRIES) + 2):
+            clock.advance(10)
+            eng.step(0)
+        self.assertEqual(eng._scheduled, {})
+        self.assertEqual(eng._retries, {})
+
+    def test_dropped_receiver_is_searched_for_soon(self):
+        eng, ch, mouse, out, clock = make()
+        eng._rescan_now.clear()
+        ch.on_dead()
+        eng.step(0)
+        self.assertEqual(eng.channels, {})
+        self.assertTrue(eng._rescan_now.is_set())
+        self.assertGreater(eng._fast_rescan_until, engine_mod.time.monotonic())
+
+    def test_status_names_the_running_copy(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        eng, ch, mouse, out, clock = make()
+        with tempfile.TemporaryDirectory() as tmp:
+            eng.status_path = Path(tmp) / "status.json"
+            eng.identity = {"command": "x run", "stamp": "abc"}
+            eng._write_status()
+            data = json.loads(eng.status_path.read_text("utf-8"))
+        self.assertEqual(data["process"], {"command": "x run", "stamp": "abc"})
+
     def test_health_check_reapplies_lost_settings(self):
         eng, ch, mouse, out, clock = make()
         mouse.reset_runtime_config()

@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
+from . import __version__
 from .config import APP_NAME, config_dir
+
+log = logging.getLogger(__name__)
 
 IS_WINDOWS = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
@@ -82,7 +88,11 @@ def is_running() -> bool:
 def run_command(windowless: bool = True) -> List[str]:
     """常駐（run）を起動するコマンド。"""
     if getattr(sys, "frozen", False):  # PyInstaller で作った実行ファイル
-        return [sys.executable, "run"]
+        exe = Path(sys.executable)
+        gui = exe.with_name("mouse-remap-gui.exe")
+        if IS_WINDOWS and windowless and exe.name.lower() == "mouse-remap.exe" and gui.exists():
+            exe = gui  # コンソール版から登録しても、ログイン時に黒い画面を出さない
+        return [str(exe), "run"]
     python = Path(sys.executable)
     if IS_WINDOWS and windowless:
         pythonw = python.with_name("pythonw.exe")
@@ -91,6 +101,93 @@ def run_command(windowless: bool = True) -> List[str]:
     if RUN_LAUNCHER.exists():
         return [str(python), str(RUN_LAUNCHER)]
     return [str(python), "-m", "mouse_remap", "run"]
+
+
+def code_stamp() -> str:
+    """このコピーの中身の目印。ファイルを上書きして更新したときも、前の常駐と見分けられるようにする。"""
+    h = hashlib.sha1()
+    if getattr(sys, "frozen", False):
+        exe = Path(run_command()[0])
+        try:
+            st = exe.stat()
+            h.update(f"{exe.name}:{st.st_size}:{st.st_mtime_ns}".encode())
+        except OSError:
+            pass
+    else:
+        for f in sorted((ROOT_DIR / "mouse_remap").glob("*.py")):
+            try:
+                h.update(f.name.encode() + b"\0" + f.read_bytes())
+            except OSError:
+                pass
+    return h.hexdigest()[:12]
+
+
+def identity() -> Dict[str, Any]:
+    """常駐が状態ファイルに書く「どのコピーが動いているか」。設定画面が自分と比べる。"""
+    return {"version": __version__, "command": _quote(run_command()), "stamp": code_stamp(), "pid": os.getpid()}
+
+
+def status_path() -> Path:
+    return config_dir() / "status.json"
+
+
+def read_status() -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads(status_path().read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def running_mismatch(status: Optional[Dict[str, Any]], mine: Dict[str, Any]) -> Optional[str]:
+    """動いている常駐が、この設定画面とは別のコピー（別のフォルダーや更新前）なら、その説明。"""
+    if status is None:
+        return None
+    proc = status.get("process")
+    if not isinstance(proc, dict) or not proc.get("command"):
+        return "前のバージョンの mouse-remap が常駐しています"
+    if proc.get("command") != mine.get("command"):
+        return f"別の場所の mouse-remap が常駐しています（{proc.get('command')}）"
+    if proc.get("stamp") != mine.get("stamp"):
+        return "更新する前の mouse-remap が常駐したままです"
+    return None
+
+
+def keep_responsive() -> None:
+    """常駐の反応が遅れないようにする（Windows）。
+
+    画面のないプロセスは、Windows 11 の省電力（EcoQoS / 効率モード）で遅く動かされることがあるので、
+    それを断り、優先度を「通常以上」にする。マウスの操作をすぐ処理するため。
+    """
+    if not IS_WINDOWS:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.SetPriorityClass.restype = wintypes.BOOL
+    process = kernel32.GetCurrentProcess()
+    if not kernel32.SetPriorityClass(process, 0x00008000):  # ABOVE_NORMAL_PRIORITY_CLASS
+        log.debug("優先度を変えられませんでした: %s", ctypes.get_last_error())
+
+    class PowerThrottlingState(ctypes.Structure):
+        _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG), ("StateMask", wintypes.ULONG)]
+
+    try:
+        set_info = kernel32.SetProcessInformation
+    except AttributeError:  # Windows 7 など
+        return
+    set_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    set_info.restype = wintypes.BOOL
+    # ControlMask に入れて StateMask を 0 にすると「省電力で遅くしないで」の意味になる
+    # 0x1: 実行速度（EcoQoS）、0x4: タイマーの精度（Windows 11 から）
+    for mask in (0x1 | 0x4, 0x1):
+        state = PowerThrottlingState(1, mask, 0)
+        if set_info(process, 4, ctypes.byref(state), ctypes.sizeof(state)):  # 4 = ProcessPowerThrottling
+            return
+    log.debug("省電力の設定を変えられませんでした: %s", ctypes.get_last_error())
 
 
 def start_background() -> None:
@@ -116,6 +213,14 @@ def request_stop(wait: float = 6.0) -> bool:
     return False
 
 
+def restart_background() -> bool:
+    """動いている常駐（古いものでも）を止めて、このコピーで起動し直す。止められなければ False。"""
+    if is_running() and not request_stop():
+        return False
+    start_background()
+    return True
+
+
 def consume_stop_request() -> bool:
     path = stop_request_path()
     if path.exists():
@@ -138,6 +243,8 @@ def clear_stale_stop_request() -> None:
 
 
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+# タスクマネージャーや「設定 > アプリ > スタートアップ」でオフにすると、ここに印が付く
+_APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 
 
 def _windows_run_key(write: bool = False):
@@ -161,19 +268,89 @@ def _linux_desktop_path() -> Path:
     return base / "autostart" / f"{APP_NAME}.desktop"
 
 
-def autostart_enabled() -> bool:
+def autostart_command() -> Optional[str]:
+    """登録されている自動起動のコマンド（なければ None）。"""
     if IS_WINDOWS:
         import winreg
 
         try:
             with _windows_run_key() as key:
-                winreg.QueryValueEx(key, APP_NAME)
-            return True
+                return str(winreg.QueryValueEx(key, APP_NAME)[0])
         except OSError:
-            return False
+            return None
     if IS_MAC:
-        return _mac_plist_path().exists()
-    return _linux_desktop_path().exists()
+        import plistlib
+
+        try:
+            with open(_mac_plist_path(), "rb") as f:
+                return _quote([str(a) for a in plistlib.load(f).get("ProgramArguments", [])])
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            return None
+    try:
+        for line in _linux_desktop_path().read_text("utf-8").splitlines():
+            if line.startswith("Exec="):
+                return line[len("Exec=") :]
+    except OSError:
+        return None
+    return ""
+
+
+def autostart_blocked() -> bool:
+    """登録はあるのに、Windows のスタートアップの設定でオフにされているか。"""
+    if not IS_WINDOWS:
+        return False
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _APPROVED_KEY, 0, winreg.KEY_READ) as key:
+            data = winreg.QueryValueEx(key, APP_NAME)[0]
+    except OSError:
+        return False
+    return bool(isinstance(data, bytes) and data and data[0] & 0x01)  # 02 = オン、03 = オフ
+
+
+def _clear_blocked() -> None:
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _APPROVED_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, APP_NAME)  # 印がなければ Windows はオンとして扱う
+    except OSError:
+        pass
+
+
+def autostart_enabled() -> bool:
+    """ログイン時に自動で起動するか（Windows でスタートアップをオフにされている場合は False）。"""
+    return autostart_command() is not None and not autostart_blocked()
+
+
+def autostart_is_this_copy() -> bool:
+    return autostart_command() == _quote(run_command())
+
+
+def sync_autostart() -> bool:
+    """自動起動が登録されていて、別の場所（前に使っていたフォルダーなど）を指していれば、このコピーに直す。
+
+    直したら True。設定画面を開いたときに呼ぶ（開いたコピーを使っているはずなので）。
+    """
+    registered = autostart_command()
+    if registered is None or registered == _quote(run_command()):
+        return False
+    blocked = autostart_blocked()
+    set_autostart(True)
+    if blocked and IS_WINDOWS:  # オフにしてあったなら、オフのままにする
+        _set_blocked_marker()
+    return True
+
+
+def _set_blocked_marker() -> None:
+    import winreg
+
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _APPROVED_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_BINARY, b"\x03" + b"\x00" * 11)
+    except OSError:
+        pass
 
 
 def set_autostart(enabled: bool) -> None:
@@ -189,6 +366,7 @@ def set_autostart(enabled: bool) -> None:
                     winreg.DeleteValue(key, APP_NAME)
                 except OSError:
                     pass
+        _clear_blocked()
         return
     if IS_MAC:
         import plistlib

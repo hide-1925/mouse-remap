@@ -237,6 +237,11 @@ class Device:
                 self._index_to_feature[index] = feature_id
         return self._features[feature_id]
 
+    def query_feature_index(self, feature_id: int) -> Optional[int]:
+        """覚えている番号を使わずに、マウスに機能の番号を問い合わせる。"""
+        r = self.bus.request(self.number, 0x00, 0, struct.pack(">H", feature_id))
+        return r[0] or None
+
     def has(self, feature_id: int) -> bool:
         return self.feature_index(feature_id) is not None
 

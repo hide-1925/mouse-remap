@@ -149,15 +149,64 @@ jobs:
           print("recorded:", got)
           assert got == ["ctrl+shift+t", "f5"], got
           PY
-      - name: Start / stop / autostart
+      - name: Start / restart / stop / autostart
         if: runner.os != 'Linux'
         run: |
           python -m mouse_remap start
           sleep 3
+          python -m mouse_remap start
+          python - <<'PY'
+          from mouse_remap import service
+          status = service.read_status()
+          print("running copy:", status and status.get("process"))
+          assert status is not None, "status file was not written"
+          assert service.running_mismatch(status, service.identity()) is None, status.get("process")
+          PY
+          python -m mouse_remap restart
+          sleep 2
           python -m mouse_remap stop
+          python - <<'PY'
+          import sys
+          from mouse_remap import service
+          if sys.platform.startswith("win"):
+              import ctypes
+              from ctypes import wintypes
+              service.keep_responsive()
+              k = ctypes.WinDLL("kernel32")
+              k.GetCurrentProcess.restype = wintypes.HANDLE
+              k.GetPriorityClass.argtypes = [wintypes.HANDLE]
+              priority = k.GetPriorityClass(k.GetCurrentProcess())
+              print("priority class:", hex(priority))
+              assert priority == 0x8000, hex(priority)
+              class State(ctypes.Structure):
+                  _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG), ("StateMask", wintypes.ULONG)]
+              st = State(1, 0, 0)
+              k.GetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+              ok = k.GetProcessInformation(k.GetCurrentProcess(), 4, ctypes.byref(st), ctypes.sizeof(st))
+              print("power throttling:", bool(ok), hex(st.ControlMask), hex(st.StateMask))
+          PY
           python -m mouse_remap autostart on
           python -m mouse_remap autostart
+          python - <<'PY'
+          import sys
+          from mouse_remap import service
+          assert service.autostart_enabled() and service.autostart_is_this_copy()
+          if sys.platform.startswith("win"):
+              import winreg
+              # タスクマネージャーでスタートアップをオフにされた状態
+              service._set_blocked_marker()
+              assert service.autostart_blocked() and not service.autostart_enabled()
+              service.set_autostart(True)
+              assert service.autostart_enabled() and not service.autostart_blocked()
+              # 前に使っていたフォルダーを指している登録
+              with service._windows_run_key(write=True) as key:
+                  winreg.SetValueEx(key, "mouse-remap", 0, winreg.REG_SZ, '"C:\\old copy\\pythonw.exe" C:\\old\\mouse_remap_run.pyw')
+              assert not service.autostart_is_this_copy()
+              assert service.sync_autostart() and service.autostart_is_this_copy()
+          print("autostart ok:", service.autostart_command())
+          PY
           python -m mouse_remap autostart off
+          python -m mouse_remap autostart
           python - <<'PY'
           from mouse_remap.config import config_dir
           print((config_dir() / "mouse-remap.log").read_text("utf-8"))
@@ -183,6 +232,9 @@ jobs:
           ./dist/mouse-remap.exe --config ci.toml check
           ./dist/mouse-remap.exe --config ci.toml export exported.toml
           ./dist/mouse-remap.exe --config ci-copy.toml import exported.toml
+          ./dist/mouse-remap.exe autostart on
+          python -c "import winreg; k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Microsoft\Windows\CurrentVersion\Run'); v = winreg.QueryValueEx(k, 'mouse-remap')[0]; print(v); assert 'mouse-remap-gui.exe' in v, v"
+          ./dist/mouse-remap.exe autostart off
           ./dist/mouse-remap.exe list || true
       - uses: actions/upload-artifact@v4
         with:
