@@ -51,7 +51,7 @@ Options+ を終了するか、アンインストールしてください（起�
 
 ### B. exe を使う方法（Python が入れられない場合）
 
-GitHub の Actions タブ → 最新の `test-and-build` → Artifacts の **mouse-remap-windows** をダウンロードします。
+GitHub の Actions タブ → 最新の `test-and-build` → Artifacts の **mouse-remap-windows-0.1.0**（末尾はバージョン）をダウンロードします。
 
 - `mouse-remap-gui.exe` … ダブルクリックで設定画面（「常駐を開始」で割り当てが有効に）
 - `mouse-remap.exe` … コマンド版（`mouse-remap.exe list` など）
@@ -61,7 +61,7 @@ GitHub の Actions タブ → 最新の `test-and-build` → Artifacts の **mou
 ## インストール（Mac）
 
 1. `mac_setup.command` をダブルクリックします（ライブラリが入り、設定画面が開きます）。
-   Python を使わない場合は、GitHub の Actions の Artifacts から **mouse-remap-macos**（`mouse-remap-app.zip`）を
+   Python を使わない場合は、GitHub の Actions の Artifacts から **mouse-remap-macos-0.1.0**（`mouse-remap-app.zip`）を
    ダウンロードして展開します。署名のないアプリなので、初回は右クリック →「開く」で起動してください。
 2. 初回はキー操作を送るための許可が必要です。
    **システム設定 → プライバシーとセキュリティ** の **「アクセシビリティ」** と **「入力監視」** で、
@@ -77,6 +77,7 @@ GitHub の Actions タブ → 最新の `test-and-build` → Artifacts の **mou
   （`ctrl+shift+t` のように直接入力もできます）
 - 「保存して反映」を押すと、動いている常駐プログラムが数秒以内に新しい設定を読み込みます
 - 上部に接続中のマウスとバッテリー残量が表示されます
+- バージョンは、ウィンドウのタイトルと右上に `ver 0.1.0` のように出ます（exe はエクスプローラーのプロパティ →「詳細」にも出ます）
 - 新しいバージョンに入れ替えたあとは、**「常駐を再起動」** を押します。
   前のバージョンや別のフォルダーの mouse-remap が動いたままのときは、上部に ⚠ でお知らせします
   （自動起動の登録も、設定画面を開いたフォルダーのものに自動で切り替わります）
@@ -312,6 +313,8 @@ python -m mouse_remap monitor
 | `python -m mouse_remap config --open` | 設定ファイルをエディターで開く |
 | `python -m mouse_remap export [ファイルかフォルダー]` | 設定を書き出す（バックアップ・移行用） |
 | `python -m mouse_remap import <ファイル>` | 書き出した設定を読み込む（前の設定は `config.bak` に残る） |
+
+`python -m mouse_remap --version` でバージョンを表示します。
 
 `--config <ファイル>` で別の設定ファイルを、`-v` で詳しいログを使えます（例: `python -m mouse_remap -v run`）。
 

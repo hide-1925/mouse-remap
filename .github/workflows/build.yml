@@ -281,14 +281,28 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -r requirements.txt pyinstaller
+      - name: Version
+        id: version
+        shell: bash
+        run: echo "version=$(python -c 'import mouse_remap; print(mouse_remap.__version__)' | tr -d '\r')" >> "$GITHUB_OUTPUT"
       - name: Build
         run: |
-          pyinstaller --noconfirm --onefile --name mouse-remap --paths . --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 scripts/app_cli.py
-          pyinstaller --noconfirm --onefile --noconsole --name mouse-remap-gui --paths . --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 scripts/app_gui.py
+          python scripts/win_version_info.py version-cli.txt mouse-remap.exe "mouse-remap"
+          python scripts/win_version_info.py version-gui.txt mouse-remap-gui.exe "mouse-remap settings"
+          pyinstaller --noconfirm --onefile --name mouse-remap --version-file version-cli.txt --paths . --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 scripts/app_cli.py
+          pyinstaller --noconfirm --onefile --noconsole --name mouse-remap-gui --version-file version-gui.txt --paths . --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 scripts/app_gui.py
+      - name: Version shows in the exe properties
+        shell: pwsh
+        run: |
+          foreach ($exe in "dist/mouse-remap.exe", "dist/mouse-remap-gui.exe") {
+            $info = (Get-Item $exe).VersionInfo
+            Write-Host "$exe : ProductVersion=$($info.ProductVersion) FileVersion=$($info.FileVersion) Description=$($info.FileDescription)"
+            if ($info.ProductVersion -ne "${{ steps.version.outputs.version }}") { throw "$exe has version '$($info.ProductVersion)'" }
+          }
       - name: Smoke test exe
         shell: bash
         run: |
-          ./dist/mouse-remap.exe --version
+          test "$(./dist/mouse-remap.exe --version | tr -d '\r')" = "${{ steps.version.outputs.version }}"
           ./dist/mouse-remap.exe --config ci.toml check
           ./dist/mouse-remap.exe --config ci.toml export exported.toml
           ./dist/mouse-remap.exe --config ci-copy.toml import exported.toml
@@ -298,7 +312,7 @@ jobs:
           ./dist/mouse-remap.exe list || true
       - uses: actions/upload-artifact@v4
         with:
-          name: mouse-remap-windows
+          name: mouse-remap-windows-${{ steps.version.outputs.version }}
           path: |
             dist/mouse-remap.exe
             dist/mouse-remap-gui.exe
@@ -313,15 +327,25 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -r requirements.txt pyinstaller
+      - name: Version
+        id: version
+        run: echo "version=$(python -c 'import mouse_remap; print(mouse_remap.__version__)')" >> "$GITHUB_OUTPUT"
       - name: Build
         run: |
           pyinstaller --noconfirm --onefile --name mouse-remap --paths . --hidden-import pynput.keyboard._darwin --hidden-import pynput.mouse._darwin scripts/app_cli.py
           pyinstaller --noconfirm --windowed --name "mouse-remap" --paths . --hidden-import pynput.keyboard._darwin --hidden-import pynput.mouse._darwin --distpath dist-app scripts/app_gui.py
-          ./dist/mouse-remap --version
+          test "$(./dist/mouse-remap --version)" = "${{ steps.version.outputs.version }}"
+          # Finder の「情報を見る」に出るバージョン。書き換えると署名が外れるので、付け直す
+          plist=dist-app/mouse-remap.app/Contents/Info.plist
+          plutil -replace CFBundleShortVersionString -string "${{ steps.version.outputs.version }}" "$plist"
+          plutil -replace CFBundleVersion -string "${{ steps.version.outputs.version }}" "$plist"
+          codesign --force --deep --sign - dist-app/mouse-remap.app
+          codesign --verify --deep --strict dist-app/mouse-remap.app
+          plutil -p "$plist" | grep -i version
           cd dist-app && zip -qry ../dist/mouse-remap-app.zip mouse-remap.app
       - uses: actions/upload-artifact@v4
         with:
-          name: mouse-remap-macos
+          name: mouse-remap-macos-${{ steps.version.outputs.version }}
           path: |
             dist/mouse-remap
             dist/mouse-remap-app.zip
