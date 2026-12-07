@@ -259,6 +259,10 @@ jobs:
           for i, shot in enumerate(shots):
               sheet.paste(shot, (0, 180 * i))
           sheet.save("gesture-display.png")
+          import base64
+          data = base64.b64encode(open("gesture-display.png", "rb").read()).decode()
+          for i in range(0, len(data), 2000):
+              print("IMG:" + data[i:i + 2000])  # 画像をログからも取り出せるように
           notepad.kill()
           print("gesture display ok")
           PY
