@@ -8,6 +8,8 @@ from mouse_remap.config import (
     ConfigError,
     default_config_text,
     dump_toml,
+    export_config,
+    import_config,
     load_config,
     parse_config_text,
 )
@@ -358,3 +360,121 @@ class GuiHelpersTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExportImportTest(unittest.TestCase):
+    """設定の書き出しと読み込み（バックアップや別の PC への移行用）."""
+
+    GOOD = '[buttons]\nback = "ctrl+c"\n'
+    BAD = '[buttons]\nback = "macro:nope"\n'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.config = self.dir / "conf" / "config.toml"
+
+    def test_export_copies_file_with_comments(self):
+        self.config.parent.mkdir()
+        self.config.write_text("# メモ\n" + self.GOOD, encoding="utf-8")
+        out = export_config(self.config, self.dir / "out.toml")
+        self.assertEqual(out, self.dir / "out.toml")
+        self.assertEqual(out.read_text(encoding="utf-8"), "# メモ\n" + self.GOOD)
+
+    def test_export_to_folder_uses_dated_name(self):
+        self.config.parent.mkdir()
+        self.config.write_text(self.GOOD, encoding="utf-8")
+        out = export_config(self.config, self.dir)
+        self.assertEqual(out.parent, self.dir)
+        self.assertTrue(out.name.startswith("mouse-remap-config-") and out.name.endswith(".toml"), out.name)
+
+    def test_export_without_config_writes_default(self):
+        out = export_config(self.config, self.dir / "out.toml")
+        parse_config_text(out.read_text(encoding="utf-8"))
+        self.assertFalse(self.config.exists())
+
+    def test_export_refuses_broken_config(self):
+        self.config.parent.mkdir()
+        self.config.write_text(self.BAD, encoding="utf-8")
+        with self.assertRaises(ConfigError):
+            export_config(self.config, self.dir / "out.toml")
+        self.assertFalse((self.dir / "out.toml").exists())
+
+    def test_import_replaces_and_keeps_backup(self):
+        self.config.parent.mkdir()
+        self.config.write_text("# 前の設定\n", encoding="utf-8")
+        src = self.dir / "new.toml"
+        src.write_text(self.GOOD, encoding="utf-8")
+        backup = import_config(src, self.config)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), self.GOOD)
+        self.assertEqual(backup, self.config.with_suffix(".bak"))
+        self.assertEqual(backup.read_text(encoding="utf-8"), "# 前の設定\n")
+
+    def test_import_creates_missing_config(self):
+        src = self.dir / "new.toml"
+        src.write_text(self.GOOD, encoding="utf-8")
+        self.assertIsNone(import_config(src, self.config))
+        self.assertEqual(self.config.read_text(encoding="utf-8"), self.GOOD)
+
+    def test_import_accepts_bom(self):
+        src = self.dir / "notepad.toml"
+        src.write_bytes(b"\xef\xbb\xbf" + self.GOOD.encode("utf-8"))
+        import_config(src, self.config)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), self.GOOD)  # BOM は外して保存
+        load_config(self.config)
+
+    def test_import_rejects_bad_file_without_touching_config(self):
+        self.config.parent.mkdir()
+        self.config.write_text(self.GOOD, encoding="utf-8")
+        for name, data in (("bad.toml", self.BAD.encode("utf-8")), ("broken.toml", b"[buttons\n"), ("sjis.toml", "# 設定\n".encode("cp932"))):
+            src = self.dir / name
+            src.write_bytes(data)
+            with self.subTest(name=name), self.assertRaises(ConfigError):
+                import_config(src, self.config)
+            self.assertEqual(self.config.read_text(encoding="utf-8"), self.GOOD)
+            self.assertFalse(self.config.with_suffix(".bak").exists())
+
+    def test_export_then_import_round_trip(self):
+        self.config.parent.mkdir()
+        self.config.write_text(default_config_text(mac=False), encoding="utf-8")
+        out = export_config(self.config, self.dir / "out.toml")
+        other = self.dir / "other" / "config.toml"
+        import_config(out, other)
+        self.assertEqual(other.read_text(encoding="utf-8"), self.config.read_text(encoding="utf-8"))
+
+    def test_cli_export_and_import(self):
+        import contextlib
+        import io
+
+        from mouse_remap import cli
+
+        def run(*argv):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = cli.main(["--config", str(self.config), *argv])
+            return code, buf.getvalue()
+
+        self.config.parent.mkdir()
+        self.config.write_text(self.GOOD, encoding="utf-8")
+        code, out = run("export", str(self.dir / "out.toml"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("書き出しました", out)
+
+        (self.dir / "bad.toml").write_text(self.BAD, encoding="utf-8")
+        code, out = run("import", str(self.dir / "bad.toml"))
+        self.assertEqual(code, 2, out)
+        self.assertIn("いまの設定は変更していません", out)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), self.GOOD)
+
+        code, out = run("import", str(self.dir / "missing.toml"))
+        self.assertEqual(code, 1, out)
+
+        self.config.write_text("# 別の設定\n", encoding="utf-8")
+        code, out = run("import", str(self.dir / "out.toml"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), self.GOOD)
+        self.assertIn(".bak", out)
+
+        self.config.write_text(self.BAD, encoding="utf-8")
+        code, out = run("export", str(self.dir / "out2.toml"))
+        self.assertEqual(code, 2, out)

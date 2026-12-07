@@ -119,6 +119,23 @@ Options+ の「アプリ固有の設定」と同じように、使っている�
 - 「書き出し…」「読み込み…」で、マクロをファイルに保存して別の PC に持っていけます
 - マクロの名前を変えると、そのマクロを使っているボタンの割り当ても自動で書き換わります
 
+### 設定の書き出し・読み込み（バックアップ・別の PC への移行）
+
+設定画面の左下の **「設定を書き出す…」** で、いまの設定（ボタンの割り当て、アプリごとの設定、マクロをすべて含む）を 1 つのファイル（`mouse-remap-config-日付.toml`）に保存できます。
+
+- 別の PC やセキュリティソフトの入れ直し後は、**「設定を読み込む…」** でそのファイルを選ぶと、設定が置き換わります
+- 読み込む前にファイルの中身を確認し、誤りがあれば何も変更しません
+- 置き換える前の設定は、設定ファイルと同じ場所の `config.bak` に残ります（元に戻すときは、これを読み込みます）
+- 画面で保存していない変更も、書き出すファイルには含まれます。読み込むと、画面で保存していない変更は消えます
+
+コマンドでも同じことができます。
+
+```
+python -m mouse_remap export                  # 今のフォルダーに mouse-remap-config-日付.toml を作る
+python -m mouse_remap export D:\backup\mouse.toml
+python -m mouse_remap import D:\backup\mouse.toml
+```
+
 ### 設定ファイル
 
 設定画面の代わりに、設定ファイルを直接編集することもできます（保存すると自動で反映されます）。
@@ -266,6 +283,8 @@ python -m mouse_remap monitor
 | `python -m mouse_remap monitor` | 押したボタンの名前を表示 |
 | `python -m mouse_remap check` | 設定ファイルの書き方を確認 |
 | `python -m mouse_remap config --open` | 設定ファイルをエディターで開く |
+| `python -m mouse_remap export [ファイルかフォルダー]` | 設定を書き出す（バックアップ・移行用） |
+| `python -m mouse_remap import <ファイル>` | 書き出した設定を読み込む（前の設定は `config.bak` に残る） |
 
 `--config <ファイル>` で別の設定ファイルを、`-v` で詳しいログを使えます（例: `python -m mouse_remap -v run`）。
 

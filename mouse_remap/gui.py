@@ -22,8 +22,12 @@ from .config import (
     ConfigError,
     app_name_matches,
     config_dir,
+    default_export_name,
     dump_toml,
+    export_header,
+    install_config,
     parse_config_text,
+    read_config_file,
     write_default_config,
 )
 from .controls import cid_from_name, cid_key, cid_label
@@ -240,9 +244,9 @@ def _activate_mac_app() -> None:
 # --- 画面 ---------------------------------------------------------------------------
 
 
-def run_gui(config_path: Path) -> int:
+def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
     import tkinter as tk
-    from tkinter import messagebox, ttk
+    from tkinter import filedialog, messagebox, ttk
 
     if not config_path.exists():
         write_default_config(config_path)
@@ -775,22 +779,90 @@ def run_gui(config_path: Path) -> int:
     build_macro_tab(macro_tab, data, presets, lambda: list(choices), on_macros_changed, mac=actions.IS_MAC)
 
     # --- 保存 ---
-    def save() -> None:
+    def current_text(header: str) -> Optional[str]:
+        """画面の設定を設定ファイルの形にする。誤りがあればメッセージを出して None。"""
         try:
             store_target()
-            text = dump_toml(cleaned_for_save(data), HEADER)
+            text = dump_toml(cleaned_for_save(data), header)
             parse_config_text(text)  # 書式の確認
         except (ConfigError, ValueError, TypeError, tk.TclError) as e:
+            messagebox.showerror("設定に誤りがあります", str(e))
+            return None
+        return text
+
+    def save() -> None:
+        text = current_text(HEADER)
+        if text is None:
+            return
+        try:
+            install_config(text, config_path)
+        except (ConfigError, OSError) as e:
             messagebox.showerror("保存できません", str(e))
             return
-        if config_path.exists():
-            backup = config_path.with_suffix(".bak")
-            try:
-                backup.write_text(config_path.read_text("utf-8"), "utf-8")
-            except OSError:
-                pass
-        config_path.write_text(text, "utf-8")
         saved_var.set(f"保存しました（{time.strftime('%H:%M:%S')}）。数秒以内に反映されます。")
+
+    def export_settings() -> None:
+        """画面に出ている設定を、ファイルに書き出す（バックアップや別の PC への移行用）。"""
+        text = current_text(export_header())
+        if text is None:
+            return
+        dest = filedialog.asksaveasfilename(
+            parent=root,
+            title="設定を書き出す",
+            initialfile=default_export_name(),
+            defaultextension=".toml",
+            filetypes=[("mouse-remap の設定", "*.toml"), ("すべてのファイル", "*")],
+        )
+        if not dest:
+            return
+        try:
+            Path(dest).write_text(text, "utf-8")
+        except OSError as e:
+            messagebox.showerror("書き出せません", str(e))
+            return
+        saved_var.set(f"設定を書き出しました: {dest}")
+
+    def import_settings() -> None:
+        """書き出した設定ファイルを読み込んで、いまの設定と置き換える。"""
+        src = filedialog.askopenfilename(
+            parent=root,
+            title="設定を読み込む",
+            filetypes=[("mouse-remap の設定", "*.toml"), ("すべてのファイル", "*")],
+        )
+        if not src:
+            return
+        try:
+            text = read_config_file(Path(src))
+            parse_config_text(text)
+        except (OSError, UnicodeDecodeError, ConfigError) as e:
+            messagebox.showerror("読み込めません", f"{Path(src).name} を読み込めませんでした（いまの設定は変更していません）。\n{e}")
+            return
+        if not messagebox.askyesno(
+            "設定を読み込む",
+            f"「{Path(src).name}」の設定で、いまの設定を置き換えますか？\n"
+            f"いまの設定は {config_path.with_suffix('.bak').name} に残します。画面で保存していない変更は消えます。",
+        ):
+            return
+        try:
+            backup = install_config(text, config_path)
+        except (ConfigError, OSError) as e:
+            messagebox.showerror("読み込めません", str(e))
+            return
+        reopen["notice"] = f"「{Path(src).name}」の設定を読み込みました。数秒以内に反映されます。" + (
+            f"（前の設定: {backup}）" if backup else ""
+        )
+        close_window()  # 読み込んだ設定で画面を開き直す
+
+    def close_window() -> None:
+        # 状態表示などの定期処理を止めてから閉じる（開き直したときに古い処理が動かないように）
+        for after_id in root.tk.splitlist(root.tk.call("after", "info")):
+            try:
+                root.after_cancel(after_id)
+            except tk.TclError:
+                pass
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", close_window)
 
     def open_file() -> None:
         from .cli import open_in_editor
@@ -799,15 +871,20 @@ def run_gui(config_path: Path) -> int:
 
     bottom = ttk.Frame(root, padding=(10, 6, 10, 10))
     bottom.pack(fill="x", side="bottom", before=notebook)
-    saved_var = tk.StringVar(value=f"設定ファイル: {config_path}")
+    saved_var = tk.StringVar(value=notice or f"設定ファイル: {config_path}")
+    reopen: Dict[str, Optional[str]] = {"notice": None}
     ttk.Label(bottom, textvariable=saved_var, wraplength=820, foreground="#555").pack(anchor="w", pady=(0, 6))
     actions_row = ttk.Frame(bottom)
     actions_row.pack(fill="x")
-    ttk.Button(actions_row, text="閉じる", command=root.destroy).pack(side="right")
+    ttk.Button(actions_row, text="閉じる", command=close_window).pack(side="right")
     ttk.Button(actions_row, text="保存して反映", command=save).pack(side="right", padx=6)
     ttk.Button(actions_row, text="ファイルを直接編集", command=open_file).pack(side="right")
+    ttk.Button(actions_row, text="設定を書き出す…", command=export_settings).pack(side="left")
+    ttk.Button(actions_row, text="設定を読み込む…", command=import_settings).pack(side="left", padx=6)
 
     if load_error:
         messagebox.showwarning("設定ファイル", f"設定ファイルを読み込めませんでした。保存すると上書きされます。\n{load_error}")
     root.mainloop()
+    if reopen["notice"]:
+        return run_gui(config_path, reopen["notice"])
     return 0

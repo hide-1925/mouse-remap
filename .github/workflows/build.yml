@@ -29,6 +29,12 @@ jobs:
         run: |
           python -m mouse_remap --config ci.toml config
           python -m mouse_remap --config ci.toml check
+          python -m mouse_remap --config ci.toml export exported.toml
+          python -m mouse_remap --config ci-copy.toml import exported.toml
+          cmp ci.toml ci-copy.toml
+          printf '[buttons]\nback = "macro:nope"\n' > broken.toml
+          if python -m mouse_remap --config ci-copy.toml import broken.toml; then echo "broken file was accepted"; exit 1; fi
+          cmp ci.toml ci-copy.toml
           python -c "import hid; print('hid ok', len(hid.enumerate(0x046D, 0)))"
           python -m mouse_remap list || true
       - name: Key names resolve on this OS
@@ -175,6 +181,8 @@ jobs:
         run: |
           ./dist/mouse-remap.exe --version
           ./dist/mouse-remap.exe --config ci.toml check
+          ./dist/mouse-remap.exe --config ci.toml export exported.toml
+          ./dist/mouse-remap.exe --config ci-copy.toml import exported.toml
           ./dist/mouse-remap.exe list || true
       - uses: actions/upload-artifact@v4
         with:

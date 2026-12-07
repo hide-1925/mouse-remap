@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import os
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -366,6 +367,68 @@ def load_config(path: Path, mac: Optional[bool] = None) -> Config:
 def write_default_config(path: Path, mac: Optional[bool] = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(default_config_text(actions.IS_MAC if mac is None else mac), encoding="utf-8")
+
+
+# --- 書き出しと読み込み（バックアップや別の PC への移行用） ---------------------------
+
+EXPORT_HEADER = """\
+# mouse-remap の設定（{when} に書き出し）
+# 読み込むには、設定画面の「設定を読み込む…」か、次のコマンドを使います:
+#   python -m mouse_remap import このファイル
+"""
+
+
+def export_header() -> str:
+    return EXPORT_HEADER.format(when=time.strftime("%Y-%m-%d %H:%M"))
+
+
+def default_export_name() -> str:
+    return f"mouse-remap-config-{time.strftime('%Y%m%d')}.toml"
+
+
+def read_config_file(path: Path) -> str:
+    # メモ帳で保存したファイルの BOM も受け付ける
+    return path.read_text(encoding="utf-8-sig")
+
+
+def export_config(path: Path, dest: Path) -> Path:
+    """いまの設定ファイルを、コメントも含めてそのまま書き出す。
+
+    設定に誤りがあれば ConfigError（書き出さない）。dest がフォルダーなら、その中に日付入りの名前で書く。
+    """
+    text = read_config_file(path) if path.exists() else default_config_text(actions.IS_MAC)
+    parse_config_text(text)
+    if dest.is_dir():
+        dest = dest / default_export_name()
+    dest.write_text(text, encoding="utf-8")
+    return dest
+
+
+def install_config(text: str, path: Path) -> Optional[Path]:
+    """text を確認してから設定ファイルにする。前の設定は .bak に残し、その場所を返す。
+
+    書式や内容に誤りがあれば ConfigError で、設定ファイルは変更しない。
+    """
+    parse_config_text(text)
+    backup: Optional[Path] = None
+    if path.exists():
+        backup = path.with_suffix(".bak")
+        try:
+            backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            backup = None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return backup
+
+
+def import_config(src: Path, path: Path) -> Optional[Path]:
+    """書き出した設定ファイルを読み込んで、いまの設定と置き換える（前の設定は .bak に残す）。"""
+    try:
+        text = read_config_file(src)
+    except UnicodeDecodeError:
+        raise ConfigError(f"{src.name}: 文字コードが UTF-8 ではありません（mouse-remap の設定ファイルではないかもしれません）") from None
+    return install_config(text, path)
 
 
 def default_config_text(mac: bool) -> str:
