@@ -324,6 +324,25 @@ class GuiHelpersTest(unittest.TestCase):
             {"up": "copy", "step": 30},
         )
 
+    def test_active_app_tracker(self):
+        from mouse_remap.foreground import ActiveAppTracker
+
+        seq = iter([("Python", 10), ("EXCEL.EXE", 20), ("EXCEL.EXE", 20), ("Python", 10), ("EXCEL.EXE", 20), None, ("chrome.exe", 30)])
+        tracker = ActiveAppTracker(lambda: next(seq), own_pid=10)
+        got = [tracker.poll() for _ in range(7)]
+        # 自分（設定画面）は覚えるだけ。ほかのアプリに切り替わった瞬間だけ名前を返す（戻ってきて再び選んだときも）
+        self.assertEqual(got, [None, "EXCEL.EXE", None, None, "EXCEL.EXE", None, "chrome.exe"])
+        self.assertEqual(tracker.history, ["chrome.exe", "EXCEL.EXE"])
+        self.assertEqual(tracker.own_names, {"python"})
+
+    def test_shell_windows_are_not_candidates(self):
+        from mouse_remap.gui import is_candidate_app
+
+        self.assertTrue(is_candidate_app("EXCEL.EXE"))
+        self.assertFalse(is_candidate_app("SearchHost.exe"))
+        self.assertFalse(is_candidate_app("mouse-remap-gui.exe"))
+        self.assertFalse(is_candidate_app("Python", ["python"]))
+
     def test_app_candidates(self):
         self.assertEqual(
             app_candidates(["EXCEL.EXE", "python.exe"], ["excel", "chrome.exe", "mouse-remap.exe"], ["python.exe"]),

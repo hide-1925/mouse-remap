@@ -78,6 +78,39 @@ jobs:
               print("running:", fg._windows_running_apps())
           print("public:", fg.get_foreground_app(), fg.list_running_apps())
           PY
+      - name: Settings window picks up the app the user switches to (informational)
+        if: runner.os != 'Linux'
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import subprocess, sys, tkinter as tk
+          from mouse_remap.foreground import ActiveAppTracker
+          tracker = ActiveAppTracker()
+          seen = []
+          root = tk.Tk()
+          root.title("mouse-remap test")
+          def poll():
+              name = tracker.poll()
+              if name:
+                  seen.append(name)
+              root.after(200, poll)
+          def to_front():
+              root.attributes("-topmost", True); root.lift(); root.focus_force()
+          def launch():
+              root.attributes("-topmost", False)
+              if sys.platform == "darwin":
+                  subprocess.Popen(["open", "-a", "TextEdit"])
+              else:
+                  subprocess.Popen(["notepad.exe"])
+          root.after(200, poll)
+          root.after(300, to_front)
+          root.after(2000, launch)
+          root.after(7000, root.destroy)
+          root.mainloop()
+          print("own names:", tracker.own_names, "seen:", seen, "history:", tracker.history)
+          assert tracker.own_names, "settings window was never recognised as our own"
+          assert any(n.lower() in ("notepad.exe", "textedit") for n in seen), seen
+          PY
       - name: Key recorder sees real key presses (informational)
         if: runner.os != 'Linux'
         continue-on-error: true

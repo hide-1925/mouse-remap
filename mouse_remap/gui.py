@@ -39,7 +39,17 @@ DIRECTION_LABELS = {"click": "クリック", "up": "上へ", "down": "下へ", "
 COMMON_LABEL = "すべてのアプリ（共通）"
 INHERIT_PREFIX = "↩ 共通の設定を使う"
 THUMBWHEEL_MODES = {"native": "横スクロール（標準）", "actions": "下の動作を実行"}
-OWN_PROCESS_NAMES = {"mouse-remap", "mouse-remap.exe"}
+OWN_PROCESS_NAMES = {"mouse-remap", "mouse-remap.exe", "mouse-remap-gui", "mouse-remap-gui.exe"}
+# 前面になっても「アプリ」ではないもの（Windows のタスクバーやスタートメニューなど）
+IGNORED_APPS = {
+    "searchhost.exe",
+    "searchapp.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "textinputhost.exe",
+    "lockapp.exe",
+    "applicationframehost.exe",
+}
 
 HEADER = """\
 # mouse-remap 設定ファイル（設定画面から保存）
@@ -144,7 +154,7 @@ def app_targets(data: Dict[str, Any]) -> List[str]:
 
 def app_candidates(recent: Iterable[str], running: Iterable[str], exclude: Iterable[str] = ()) -> List[str]:
     """「アプリを追加」の候補。最近使ったアプリ → 開いているアプリの順。重複と自分自身は除く。"""
-    skip = {n.lower() for n in OWN_PROCESS_NAMES} | {n.lower() for n in exclude}
+    skip = {n.lower() for n in OWN_PROCESS_NAMES} | IGNORED_APPS | {n.lower() for n in exclude}
     result: List[str] = []
     seen = set()
     for name in list(recent) + list(running):
@@ -156,6 +166,11 @@ def app_candidates(recent: Iterable[str], running: Iterable[str], exclude: Itera
         seen.add(norm)
         result.append(name)
     return result
+
+
+def is_candidate_app(name: str, exclude: Iterable[str] = ()) -> bool:
+    """「アプリを追加」で自動で読み込んでよいアプリか（自分自身やタスクバーなどは除く）。"""
+    return bool(app_candidates([name], [], exclude))
 
 
 def read_status_data() -> Optional[Dict[str, Any]]:
@@ -297,6 +312,24 @@ def run_gui(config_path: Path) -> int:
         service_row, text="ログイン時に自動で開始", variable=autostart_var, command=toggle_autostart
     ).pack(side="left", padx=12)
     refresh_status()
+
+    # --- 前面のアプリの見張り（「アプリを追加」で、使っているアプリを自動で読み込むため） ---
+    from .foreground import ActiveAppTracker
+
+    tracker = ActiveAppTracker()
+    app_listeners: List[Any] = []
+
+    def own_names() -> List[str]:
+        return _own_process_names() + sorted(tracker.own_names)
+
+    def poll_active() -> None:
+        name = tracker.poll()
+        if name and is_candidate_app(name, own_names()):
+            for listener in list(app_listeners):
+                listener(name)
+        root.after(400, poll_active)
+
+    root.after(400, poll_active)
 
     # --- タブ（ボタンの割り当て / マクロ） ---
     notebook = ttk.Notebook(root)
@@ -597,10 +630,17 @@ def run_gui(config_path: Path) -> int:
         status = read_status_data() or {}
         recent = [n for n in status.get("recent_apps", []) if isinstance(n, str)]
 
-        def candidates() -> List[str]:
-            from .foreground import list_running_apps
+        def active_apps() -> List[str]:
+            """実際に前面で使われたアプリ（新しい順）。設定画面を開いてからのもの → 常駐側の記録の順。"""
+            return app_candidates(tracker.history + recent, [], own_names())
 
-            return app_candidates(recent, list_running_apps(), _own_process_names())
+        def candidates() -> List[str]:
+            running: List[str] = []
+            if show_background.get():
+                from .foreground import list_running_apps
+
+                running = list_running_apps()
+            return app_candidates(active_apps(), running, own_names())
 
         dlg = tk.Toplevel(root)
         dlg.title("アプリを追加")
@@ -610,21 +650,47 @@ def run_gui(config_path: Path) -> int:
         ttk.Label(
             frame,
             text=(
-                "割り当てを変えたいアプリを一覧から選ぶか、名前を入力してください。\n"
-                "Windows では実行ファイル名（例: EXCEL.EXE、chrome.exe）、Mac ではアプリ名（例: Microsoft Excel）です。\n"
-                "一覧にないときは、そのアプリを開いてから「一覧を更新」を押してください。"
+                "割り当てを変えたいアプリを選んでください。\n"
+                "この画面を開いたまま、そのアプリのウィンドウをクリックすると、自動でここに読み込みます。"
             ),
             justify="left",
         ).pack(anchor="w")
-        name_cb = ttk.Combobox(frame, values=candidates(), width=48)
-        name_cb.pack(anchor="w", pady=8)
-        name_cb.focus_set()
+        name_cb = ttk.Combobox(frame, width=48)
+        name_cb.pack(anchor="w", pady=(8, 2))
+        hint_var = tk.StringVar()
+        ttk.Label(frame, textvariable=hint_var, foreground="#1a5fb4", wraplength=620, justify="left").pack(anchor="w")
+        show_background = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            frame,
+            text="バックグラウンドのアプリ（開いているだけのアプリ）も一覧に出す",
+            variable=show_background,
+            command=lambda: name_cb.configure(values=candidates()),
+        ).pack(anchor="w", pady=(6, 0))
+        ttk.Label(
+            frame,
+            text="名前は Windows では実行ファイル名（例: EXCEL.EXE）、Mac ではアプリ名（例: Microsoft Excel）です。直接入力もできます。",
+            foreground="#555",
+            wraplength=620,
+            justify="left",
+        ).pack(anchor="w", pady=(6, 0))
         row_ = ttk.Frame(frame)
-        row_.pack(fill="x")
+        row_.pack(fill="x", pady=(10, 0))
+
+        def on_active(name: str) -> None:
+            """ほかのアプリがクリックされたら、そのアプリを読み込む。"""
+            name_cb.configure(values=candidates())
+            name_cb.set(name)
+            hint_var.set(f"いま使った「{name}」を読み込みました。よければこの画面に戻って「追加」を押してください。")
+
+        def close() -> None:
+            if on_active in app_listeners:
+                app_listeners.remove(on_active)
+            dlg.destroy()
 
         def ok() -> None:
             name = name_cb.get().strip()
             if not name:
+                hint_var.set("アプリを選ぶか、名前を入力してください。")
                 return
             existing = next((a for a in app_targets(data) if app_name_matches(a, name)), None)
             try:
@@ -635,16 +701,29 @@ def run_gui(config_path: Path) -> int:
             if existing is None:
                 data.setdefault("app", {})[name] = {}
                 existing = name
-            dlg.destroy()
+            close()
             refresh_targets(existing)
             load_target(existing)
 
-        ttk.Button(row_, text="キャンセル", command=dlg.destroy).pack(side="right")
+        ttk.Button(row_, text="キャンセル", command=close).pack(side="right")
         ttk.Button(row_, text="追加", command=ok).pack(side="right", padx=6)
-        ttk.Button(row_, text="一覧を更新", command=lambda: name_cb.configure(values=candidates())).pack(side="left")
         name_cb.bind("<Return>", lambda e: ok())
+        dlg.protocol("WM_DELETE_WINDOW", close)
+
+        name_cb.configure(values=candidates())
+        latest = active_apps()
+        if latest:
+            name_cb.set(latest[0])
+            hint_var.set(
+                f"直前に使っていた「{latest[0]}」を読み込みました。"
+                "違うときは、使いたいアプリのウィンドウを一度クリックしてください。"
+            )
+        else:
+            hint_var.set("使いたいアプリのウィンドウを一度クリックすると、ここに読み込みます。")
+        app_listeners.append(on_active)
         dlg.wait_visibility()
         dlg.grab_set()
+        name_cb.focus_set()
 
     def delete_app() -> None:
         target = current["target"]
