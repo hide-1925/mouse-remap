@@ -20,7 +20,7 @@ import logging
 import subprocess
 import sys
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
@@ -454,6 +454,24 @@ def parse_macro_steps(name: str, steps: List[str], mac: Optional[bool] = None) -
             raise ValueError(f"{i + 1} 番目（{spec!r}）: {e}") from None
         parsed.append(action)
     return Macro(name, parsed)
+
+
+def describe(action: Any) -> str:
+    """動作を人が読める名前にする（ジェスチャーの表示用）。"""
+    if action is None:
+        return "割り当てなし"
+    if action is NATIVE:
+        return "標準の動作"
+    if isinstance(action, NoAction):
+        return "何もしない"
+    text = getattr(action, "text", "") or ""
+    if text in PRESETS:
+        return PRESETS[text][0]
+    if isinstance(action, Macro):
+        return f"マクロ「{action.name}」"
+    if isinstance(action, KeyCombo):
+        return "+".join(part[:1].upper() + part[1:] for part in text.split("+"))
+    return text
 
 
 def preset_choices(mac: Optional[bool] = None) -> List[Tuple[str, str]]:

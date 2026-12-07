@@ -31,7 +31,7 @@ class FakeMouse:
         self.controls = [
             (0x0050, 0x0038, 0x01),  # 左クリック（割り当て不可）
             (0x0051, 0x0039, 0x01),
-            (0x0052, 0x003A, DIVERTABLE),
+            (0x0052, 0x003A, DIVERTABLE | (RAWXY if with_rawxy else 0)),  # MX Master 3S のホイールボタンも raw XY 可
             (0x0053, 0x003C, DIVERTABLE),
             (0x0056, 0x003E, DIVERTABLE),
             (0x00C3, 0x00A9, DIVERTABLE | (RAWXY if with_rawxy else 0)),

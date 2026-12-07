@@ -6,15 +6,16 @@ import collections
 import contextlib
 import json
 import logging
+import math
 import queue
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from . import hidpp
-from .actions import MACRO_STEP_GAP, NATIVE, Action, Macro, MouseButton, Output, Wait
+from .actions import MACRO_STEP_GAP, NATIVE, Action, Macro, MouseButton, Output, Wait, describe
 from .config import ButtonBinding, Config, ConfigError, Profile, load_config
 from .controls import cid_key, cid_label
 from .hidpp import Bus, ControlInfo, Device, Feature, HidppError
@@ -83,7 +84,45 @@ class GestureState:
     binding: Optional[ButtonBinding] = None  # 押した時点の割り当て（途中でアプリが変わっても使う）
     dx: int = 0
     dy: int = 0
-    fired: bool = False
+    moved: bool = False  # 一度でも判定の移動量を超えた（離してもクリックにしない）
+    shown: Optional[str] = None  # 画面に出している表示
+
+
+# ジェスチャーの向き。角度（右 = 0 度、上 = 90 度）の順
+DIRECTIONS_BY_ANGLE = ("right", "up_right", "up", "up_left", "left", "down_left", "down", "down_right")
+DIRECTION_ARROWS = {
+    "up": "↑", "down": "↓", "left": "←", "right": "→",
+    "up_left": "↖", "up_right": "↗", "down_left": "↙", "down_right": "↘",
+}
+DIRECTION_NAMES = {
+    "up": "上", "down": "下", "left": "左", "right": "右",
+    "up_left": "左上", "up_right": "右上", "down_left": "左下", "down_right": "右下",
+}
+
+
+def gesture_direction(dx: int, dy: int, assigned: Iterable[str] = ()) -> str:
+    """移動量からジェスチャーの向きを決める（dy は下向きが正）。
+
+    斜めは、その斜めに動作が割り当ててあるときだけ使う。割り当てのない斜めは、近い上下左右にする。
+    """
+    angle = math.degrees(math.atan2(-dy, dx)) % 360
+    direction = DIRECTIONS_BY_ANGLE[int((angle + 22.5) // 45) % 8]
+    if "_" in direction and direction not in assigned:
+        if abs(dx) >= abs(dy):
+            direction = "right" if dx > 0 else "left"
+        else:
+            direction = "down" if dy > 0 else "up"
+    return direction
+
+
+class GestureDisplay:
+    """ジェスチャーの向きと動作を画面に出す（何もしない版。Windows では gesture_display.py のものを使う）。"""
+
+    def show(self, text: str, final: bool) -> None:
+        pass
+
+    def hide(self) -> None:
+        pass
 
 
 @dataclass
@@ -172,6 +211,7 @@ class Engine:
         self.monitor: Optional[Callable[[str], None]] = None  # monitor コマンド用
         self.stop_requested: Optional[Callable[[], bool]] = None  # stop コマンドからの終了依頼
         self.app_provider: Optional[Callable[[], Optional[str]]] = None  # 前面のアプリ名を返す関数
+        self.gesture_display: GestureDisplay = GestureDisplay()  # ジェスチャーの表示（Windows では画面に出す）
         self.current_app: Optional[str] = None
         self.recent_apps: List[str] = []  # 最近使ったアプリ（設定画面の「アプリを追加」用）
         self._app_watcher = None
@@ -739,7 +779,9 @@ class Engine:
         g = md.gesture
         if g is not None and g.cid == cid:
             md.gesture = None
-            if not g.fired and g.binding is not None:
+            if g.moved and g.binding is not None:
+                self._finish_gesture(md, g)
+            elif g.binding is not None:
                 moved = f"（移動 x={g.dx:+d}, y={g.dy:+d}）"
                 if g.binding.click is not NATIVE:
                     self._do(g.binding.click.trigger)
@@ -755,28 +797,57 @@ class Engine:
                     what = "→ 何もしない（クリックの割り当てなし）"
                 self._log_press(md, cid, f"をクリック{moved}{what}")
 
+    def _gesture_threshold(self, md: ManagedDevice) -> int:
+        profile = md.base_profile or md.profile
+        return profile.gesture_threshold if profile else 50
+
     def _on_raw_xy(self, md: ManagedDevice, dx: int, dy: int) -> None:
         g = md.gesture
         if g is None:
             return
         g.dx += dx
         g.dy += dy
-        if self.monitor is not None or g.fired or md.profile is None:
+        if self.monitor is not None or g.binding is None:
             return
-        threshold = md.profile.gesture_threshold
-        if max(abs(g.dx), abs(g.dy)) < threshold:
+        threshold = self._gesture_threshold(md)
+        far = math.hypot(g.dx, g.dy) >= threshold
+        if not g.moved and not far:
             return
-        if abs(g.dx) >= abs(g.dy):
-            direction = "right" if g.dx > 0 else "left"
+        g.moved = True
+        # 離すまで向きは決めない。いまの向きと動作を画面に出す（戻すとキャンセル）
+        if far:
+            direction = gesture_direction(g.dx, g.dy, g.binding.gestures)
+            text = f"{DIRECTION_ARROWS[direction]}  {describe(g.binding.gestures.get(direction))}"
         else:
-            direction = "down" if g.dy > 0 else "up"
-        g.fired = True
-        action = g.binding.gestures.get(direction) if g.binding else None
+            text = "×  キャンセル"
+        if text != g.shown:
+            g.shown = text
+            self._show_gesture(md, text, final=False)
+
+    def _finish_gesture(self, md: ManagedDevice, g: GestureState) -> None:
+        """ジェスチャーボタンを離したとき。動かした向きの動作をする。"""
+        moved = f"（移動 x={g.dx:+d}, y={g.dy:+d}）"
+        if math.hypot(g.dx, g.dy) < self._gesture_threshold(md):
+            self._show_gesture(md, "×  キャンセル", final=True)
+            self._log_press(md, g.cid, f"を動かしてから戻した{moved}→ キャンセル（何もしない）")
+            return
+        assert g.binding is not None
+        direction = gesture_direction(g.dx, g.dy, g.binding.gestures)
+        action = g.binding.gestures.get(direction)
         if action is not None:
             self._do(action.trigger)
-        label = {"up": "上", "down": "下", "left": "左", "right": "右"}[direction]
+        self._show_gesture(md, f"{DIRECTION_ARROWS[direction]}  {describe(action)}", final=True)
         what = f"→ {action.text}" if action is not None else "→ 何もしない（この向きの割り当てなし）"
-        self._log_press(md, g.cid, f"を押しながら{label}へ動かした（移動 x={g.dx:+d}, y={g.dy:+d}）{what}")
+        self._log_press(md, g.cid, f"を押しながら{DIRECTION_NAMES[direction]}へ動かした{moved}{what}")
+
+    def _show_gesture(self, md: ManagedDevice, text: str, final: bool) -> None:
+        profile = md.base_profile or md.profile
+        if profile is not None and not profile.show_gesture:
+            return
+        try:
+            self.gesture_display.show(text, final)
+        except Exception as e:  # 表示できなくても動作には関係ない
+            log.debug("ジェスチャーを表示できませんでした: %s", e)
 
     # --- サムホイール -------------------------------------------------------------
 

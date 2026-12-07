@@ -134,8 +134,12 @@ def cmd_run(args) -> int:
     except Exception as e:  # 失敗しても動作には関係ない
         log.debug("優先度の設定に失敗: %s", e)
     from .foreground import get_foreground_app
+    from .gesture_display import create_display
 
     engine.app_provider = get_foreground_app
+    display = create_display()  # Windows のみ。表示するかは設定（show_gesture）で決める
+    if display is not None:
+        engine.gesture_display = display
     if engine.config.app_names():
         log.info("アプリごとの設定: %s", ", ".join(engine.config.app_names()))
     signal.signal(signal.SIGINT, lambda *_: engine.stop())
