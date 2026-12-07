@@ -99,20 +99,6 @@ jobs:
               if sys.platform == "darwin":  # ターミナルから起動した Python のウィンドウを前面に出す
                   from mouse_remap.gui import _activate_mac_app
                   _activate_mac_app()
-          def dump():
-              if sys.platform == "darwin":
-                  import os
-                  from mouse_remap import foreground as fg
-                  Quartz, windows = fg._mac_windows()
-                  print("own pid", os.getpid(), "info", fg.get_foreground_info())
-                  for w in list(windows)[:8]:
-                      print("  win", w.get(Quartz.kCGWindowLayer), w.get(Quartz.kCGWindowOwnerName), w.get(Quartz.kCGWindowOwnerPID))
-                  try:
-                      from AppKit import NSWorkspace
-                      app = NSWorkspace.sharedWorkspace().frontmostApplication()
-                      print("  frontmost:", app.localizedName(), app.processIdentifier())
-                  except Exception as e:
-                      print("  frontmost: n/a", e)
           def launch():
               if sys.platform == "darwin":
                   subprocess.Popen(["open", "-a", "TextEdit"])
@@ -120,7 +106,6 @@ jobs:
                   subprocess.Popen(["notepad.exe"])
           root.after(200, poll)
           root.after(300, to_front)
-          root.after(1500, dump)
           root.after(2000, launch)
           root.after(7000, root.destroy)
           root.mainloop()
