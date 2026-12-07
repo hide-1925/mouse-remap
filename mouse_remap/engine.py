@@ -504,7 +504,7 @@ class Engine:
                 if profile is md.profile:
                     continue  # 割り当てが同じ（どちらも共通の設定など）
                 md.profile = profile
-                log.info("%s: %s 用の割り当てに切り替えました", md.name, self.config.matching_app(md.name, name) or "共通")
+                log.info("%s: %s の割り当てに切り替えました", md.name, self._profile_label(md))
                 if defer or md.pressed or md.gesture or md.held:
                     md.pending_divert = True
                 else:
@@ -671,6 +671,17 @@ class Engine:
         if md.pending_divert and not now and md.gesture is None and not md.held:
             self._try_sync(md)
 
+    def _profile_label(self, md: ManagedDevice) -> str:
+        """いま使っている割り当ての名前（ログ用）。共通の割り当てなら、そのときのアプリ名も付ける。"""
+        app = self.config.matching_app(md.name, self.current_app)
+        if app:
+            return f"{app} 用"
+        return f"共通（{self.current_app}）" if self.current_app else "共通"
+
+    def _log_press(self, md: ManagedDevice, cid: int, what: str) -> None:
+        """押したボタンで何をしたか。「反応しない」ときに、ボタンが届いていたかと、何をしたかを見られるように。"""
+        log.info("%s: %s %s [%s の割り当て]", md.name, cid_key(cid), what, self._profile_label(md))
+
     def _binding(self, md: ManagedDevice, cid: int) -> Optional[ButtonBinding]:
         return md.profile.buttons.get(cid) if md.profile else None
 
@@ -685,19 +696,25 @@ class Engine:
             return
         action = binding.click if binding is not None else NATIVE
         if action is NATIVE:
-            # このアプリでは「標準の動作」なのに、横取りの切り替えが間に合わなかった場合
+            # このアプリでは「標準の動作」。横取りしたままのボタンなので、本来の動作を代わりに出す
             if cid in NATIVE_MOUSE_BUTTONS:
                 action = MouseButton(NATIVE_MOUSE_BUTTONS[cid])
             elif cid == SHIFT_BUTTON:
                 self._toggle_ratchet(md)
+                self._log_press(md, cid, "→ 標準の動作（ラチェットの切り替え）")
                 return
             else:
+                self._log_press(md, cid, "→ 標準の動作（代わりに出せないので何もしない）")
                 return
+            what = f"→ 標準の動作（{action.text}）"
+        else:
+            what = f"→ {action.text}"
         if action.holdable:
             self._do(action.press)
             md.held[cid] = action
         else:
             self._do(action.trigger)
+        self._log_press(md, cid, what)
 
     def _toggle_ratchet(self, md: ManagedDevice) -> None:
         """モードシフトボタン本来の動作（ラチェット ⇔ フリースピン）を代わりに行う。"""
@@ -723,12 +740,20 @@ class Engine:
         if g is not None and g.cid == cid:
             md.gesture = None
             if not g.fired and g.binding is not None:
+                moved = f"（移動 x={g.dx:+d}, y={g.dy:+d}）"
                 if g.binding.click is not NATIVE:
                     self._do(g.binding.click.trigger)
+                    what = f"→ {g.binding.click.text}"
                 elif cid in NATIVE_MOUSE_BUTTONS:  # ジェスチャーだけ割り当てたボタンの、ふつうのクリック
-                    self._do(MouseButton(NATIVE_MOUSE_BUTTONS[cid]).trigger)
+                    action = MouseButton(NATIVE_MOUSE_BUTTONS[cid])
+                    self._do(action.trigger)
+                    what = f"→ 標準の動作（{action.text}）"
                 elif cid == SHIFT_BUTTON:
                     self._toggle_ratchet(md)
+                    what = "→ 標準の動作（ラチェットの切り替え）"
+                else:
+                    what = "→ 何もしない（クリックの割り当てなし）"
+                self._log_press(md, cid, f"をクリック{moved}{what}")
 
     def _on_raw_xy(self, md: ManagedDevice, dx: int, dy: int) -> None:
         g = md.gesture
@@ -747,9 +772,11 @@ class Engine:
             direction = "down" if g.dy > 0 else "up"
         g.fired = True
         action = g.binding.gestures.get(direction) if g.binding else None
-        log.debug("%s: ジェスチャー %s", md.name, direction)
         if action is not None:
             self._do(action.trigger)
+        label = {"up": "上", "down": "下", "left": "左", "right": "右"}[direction]
+        what = f"→ {action.text}" if action is not None else "→ 何もしない（この向きの割り当てなし）"
+        self._log_press(md, g.cid, f"を押しながら{label}へ動かした（移動 x={g.dx:+d}, y={g.dy:+d}）{what}")
 
     # --- サムホイール -------------------------------------------------------------
 
