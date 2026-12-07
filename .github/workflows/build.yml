@@ -43,6 +43,10 @@ jobs:
           print("keys missing on this OS:", missing)
           out.key_down("shift"); out.key_up("shift")  # 実際に送れるか
           print("key send ok")
+          import sys
+          if sys.platform == "darwin":
+              out.mouse_down("back"); out.mouse_up("back")
+              print("mac back button ok")
           PY
       - name: macOS hidapi can be opened non-exclusively
         if: runner.os == 'macOS'

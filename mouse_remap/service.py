@@ -137,12 +137,15 @@ def clear_stale_stop_request() -> None:
 # --- ログイン時の自動起動 ---------------------------------------------------------
 
 
-def _windows_run_key():
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def _windows_run_key(write: bool = False):
     import winreg
 
-    return winreg.OpenKey(
-        winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_ALL_ACCESS
-    )
+    if write:  # キーがない環境もあるので、なければ作る
+        return winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_ALL_ACCESS)
+    return winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_READ)
 
 
 def _quote(cmd: List[str]) -> str:
@@ -178,7 +181,7 @@ def set_autostart(enabled: bool) -> None:
     if IS_WINDOWS:
         import winreg
 
-        with _windows_run_key() as key:
+        with _windows_run_key(write=True) as key:
             if enabled:
                 winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, _quote(cmd))
             else:

@@ -414,9 +414,17 @@ class PynputOutput(Output):
         self._kb.release(self._resolve(key))
 
     def mouse_down(self, button: str) -> None:
+        if button not in self._buttons and IS_MAC:
+            return _mac_other_button(button, True)
+        if button not in self._buttons:
+            raise ValueError(f"このOSでは使えないマウスボタンです: {button}")
         self._mouse.press(self._buttons[button])
 
     def mouse_up(self, button: str) -> None:
+        if button not in self._buttons and IS_MAC:
+            return _mac_other_button(button, False)
+        if button not in self._buttons:
+            raise ValueError(f"このOSでは使えないマウスボタンです: {button}")
         self._mouse.release(self._buttons[button])
 
     def scroll(self, dx: int, dy: int) -> None:
@@ -424,3 +432,16 @@ class PynputOutput(Output):
 
     def type_text(self, text: str) -> None:
         self._kb.type(text)
+
+
+def _mac_other_button(button: str, down: bool) -> None:
+    """macOS で戻る/進むボタン（ボタン番号 3/4）を送る。pynput では送れないため Quartz を直接使う。"""
+    import Quartz  # pynput が依存している pyobjc に含まれる
+
+    number = {"back": 3, "forward": 4}.get(button)
+    if number is None:
+        raise ValueError(f"このOSでは使えないマウスボタンです: {button}")
+    pos = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+    kind = Quartz.kCGEventOtherMouseDown if down else Quartz.kCGEventOtherMouseUp
+    event = Quartz.CGEventCreateMouseEvent(None, kind, pos, number)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
