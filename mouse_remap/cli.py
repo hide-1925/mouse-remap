@@ -126,6 +126,7 @@ def cmd_run(args) -> int:
     except ConfigError as e:
         log.error("%s", e)
         return 2
+    log.info("mouse-remap ver %s を起動しました", __version__)
     log.info("設定ファイル: %s", args.config)
     engine.stop_requested = service.consume_stop_request
     engine.identity = service.identity()

@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from . import actions, service
+from . import __version__, actions, service
 from .gui_macro import build_macro_tab, rename_macro_refs
 from .keyrecord import ask_keystroke, recording, split_spec
 from .config import (
@@ -267,6 +267,11 @@ def status_message(status: Optional[Dict[str, Any]], alive: bool, mismatch: Opti
     return "起動中：" + " / ".join(parts)
 
 
+def window_title() -> str:
+    return f"mouse-remap 設定  ver {__version__}"
+
+
+VERSION_LABEL = f"ver {__version__}"
 WARNING_COLOR = "#c42b1c"
 START_TIMEOUT = 10.0  # 常駐を開始してから、動き出すのを待つ秒数
 
@@ -363,7 +368,7 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
     devices, running = read_status()
 
     root = tk.Tk()
-    root.title("mouse-remap 設定")
+    root.title(window_title())
     root.geometry("860x800")
     if actions.IS_MAC:
         # キーの記録中に Cmd+Q を押しても終了しないようにする
@@ -479,6 +484,7 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
             messagebox.showerror("自動起動", str(e))
         autostart_var.set(service.autostart_enabled())
 
+    ttk.Label(service_row, text=VERSION_LABEL, foreground="#555").pack(side="right")
     ttk.Button(service_row, text="常駐を開始", command=start_service).pack(side="left")
     ttk.Button(service_row, text="常駐を停止", command=stop_service).pack(side="left", padx=6)
     ttk.Button(service_row, text="常駐を再起動", command=restart_service).pack(side="left")

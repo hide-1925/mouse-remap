@@ -149,6 +149,9 @@ def running_mismatch(status: Optional[Dict[str, Any]], mine: Dict[str, Any]) -> 
     if proc.get("command") != mine.get("command"):
         return f"別の場所の mouse-remap が常駐しています（{proc.get('command')}）"
     if proc.get("stamp") != mine.get("stamp"):
+        old = proc.get("version")
+        if old and old != mine.get("version"):
+            return f"更新する前の mouse-remap（ver {old}）が常駐したままです"
         return "更新する前の mouse-remap が常駐したままです"
     return None
 
