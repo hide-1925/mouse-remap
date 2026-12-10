@@ -35,6 +35,9 @@ FAST_RESCAN_PERIOD = 30.0
 # 横取りしたボタンが「標準の動作」のときに代わりに送るマウスボタン
 NATIVE_MOUSE_BUTTONS = {0x0050: "left", 0x0051: "right", 0x0052: "middle", 0x0053: "back", 0x0056: "forward"}
 SHIFT_BUTTON = 0x00C4
+TILT_BUTTONS = {0x005B: -1, 0x005D: 1}  # ホイールのチルト → 横スクロールの向き
+TILT_GAP = 0.35  # チルトを倒したままのとき、この間隔より短く続く通知は 1 回の操作とみなす
+ELECOM_NAME = "エレコムのマウス"
 # 横取りしたままでも「標準の動作」を代わりに出せるボタン
 EMULATED_NATIVE = frozenset(NATIVE_MOUSE_BUTTONS) | {SHIFT_BUTTON}
 SLOW_PRESS = 0.05  # ボタンを押してから動作するまでにこれ以上かかったら、原因をログに残す
@@ -129,7 +132,7 @@ class GestureDisplay:
 class ManagedDevice:
     channel_id: int
     number: int
-    device: Device
+    device: Optional[Device]  # エレコムのマウスでは None（HID++ ではなく、Windows のマウスの操作を横取りする）
     name: str = ""
     active: bool = False
     profile: Optional[Profile] = None  # いま前面のアプリに対する割り当て
@@ -157,6 +160,7 @@ class ManagedDevice:
     # アプリを切り替えるたびにマウスへ書き込まなくて済むよう、横取りしたままにする。
     keep_diverted: Set[int] = field(default_factory=set)
     wpid: Optional[bytes] = None  # レシーバーが知らせるマウスの種類（入れ替わりの検出用）
+    elecom: bool = False  # エレコムのマウス（[elecom] の割り当てを使う）
 
 
 class ChannelState:
@@ -221,6 +225,13 @@ class Engine:
         self._status_written = float("-inf")
         self._received_at: Optional[float] = None  # いま処理しているレポートを受け取った時刻（perf_counter）
         self._slow_work: "collections.deque[Tuple[str, float, float]]" = collections.deque(maxlen=30)
+        # エレコムのマウス（Windows）。elecom_hook はマウスの操作を横取りする部品（winmouse.ElecomHook）
+        self.elecom: Optional[ManagedDevice] = None
+        self.elecom_hook = None
+        # 横取りの部品を作る関数（post を受け取る）。Windows では winmouse.create_hook
+        self.elecom_factory: Optional[Callable[[Callable[[tuple], None]], Any]] = None
+        self.elecom_devices: List[str] = []  # つながっているエレコムのマウスの名前
+        self._tilt_last: Dict[int, float] = {}
 
     # --- 外部からの操作 ---------------------------------------------------------
 
@@ -556,6 +567,7 @@ class Engine:
                     md.pending_divert = True
                 else:
                     self._try_sync(md)
+        self._apply_elecom(announce=True)
         self._write_status()
 
     def _remember_app(self, name: str) -> None:
@@ -720,7 +732,10 @@ class Engine:
 
     def _profile_label(self, md: ManagedDevice) -> str:
         """いま使っている割り当ての名前（ログ用）。共通の割り当てなら、そのときのアプリ名も付ける。"""
-        app = self.config.matching_app(md.name, self.current_app)
+        if md.elecom:
+            app = self.config.matching_elecom_app(self.current_app)
+        else:
+            app = self.config.matching_app(md.name, self.current_app)
         if app:
             return f"{app} 用"
         return f"共通（{self.current_app}）" if self.current_app else "共通"
@@ -864,6 +879,103 @@ class Engine:
             self.gesture_display.show(text, final)
         except Exception as e:  # 表示できなくても動作には関係ない
             log.debug("ジェスチャーを表示できませんでした: %s", e)
+
+    # --- エレコムのマウス（Windows のマウスの操作を横取りする） ------------------------
+
+    def start_elecom(self, hook) -> None:
+        """エレコムのマウスの横取りを始める。hook は set_rules / close を持つもの（winmouse.ElecomHook）。"""
+        self.elecom_hook = hook
+        self.elecom = ManagedDevice(channel_id=0, number=0, device=None, name=ELECOM_NAME, active=True, elecom=True)
+        self._apply_elecom()
+
+    def _sync_elecom(self) -> None:
+        """[elecom] に割り当てがあれば横取りを始め、なくなれば止める。"""
+        wanted = self.monitor is not None or self.config.has_elecom()
+        if wanted and self.elecom_hook is None and self.elecom_factory is not None:
+            hook = self.elecom_factory(self.events.put)
+            if hook is not None:
+                log.info("エレコムのマウスのボタンの横取りを始めました")
+                self.start_elecom(hook)
+        elif not wanted and self.elecom_hook is not None:
+            self._stop_elecom()
+            log.info("エレコムのマウスの割り当てがないので、横取りをやめました")
+
+    def _stop_elecom(self) -> None:
+        hook, self.elecom_hook = self.elecom_hook, None
+        self.elecom = None
+        self.elecom_devices = []
+        if hook is not None:
+            try:
+                hook.close()
+            except Exception as e:
+                log.debug("エレコムのマウスの横取りを止められませんでした: %s", e)
+
+    def _apply_elecom(self, announce: bool = False) -> None:
+        """いまのアプリに合わせて、エレコムのマウスの割り当てと、横取りするボタンを決め直す。"""
+        md = self.elecom
+        if md is None:
+            return
+        md.base_profile = self.config.elecom_profile(None)
+        md.dpi = self.config.elecom_dpi()
+        profile = self.config.elecom_profile(self.current_app)
+        if profile is md.profile:
+            return
+        md.profile = profile
+        if announce:
+            log.info("%s: %s の割り当てに切り替えました", md.name, self._profile_label(md))
+        if self.elecom_hook is not None:
+            self.elecom_hook.set_rules(self.elecom_rules(profile), observe=self.monitor is not None)
+
+    @staticmethod
+    def elecom_rules(profile: Profile) -> Dict[int, Tuple[bool, bool]]:
+        """ボタン → (横取りするか, ジェスチャーを使うか)。「標準の動作」のボタンは横取りしない（そのまま届く）。"""
+        rules = {}
+        for cid, binding in profile.buttons.items():
+            gestures = binding.has_gestures and cid not in TILT_BUTTONS
+            rules[cid] = (binding.click is not NATIVE or gestures, gestures)
+        return rules
+
+    def _on_elecom(self, ev: tuple) -> None:
+        md = self.elecom
+        kind = ev[1]
+        if kind == "devices":
+            self.elecom_devices = list(ev[2])
+            log.info("エレコムのマウス: %s", "、".join(self.elecom_devices) if self.elecom_devices else "見つかりません")
+            self._write_status()
+            return
+        if md is None:
+            return
+        if kind == "down":
+            self._refresh_app()
+            md.pressed.add(ev[2])
+            self._button_down(md, ev[2])
+        elif kind == "up":
+            md.pressed.discard(ev[2])
+            self._button_up(md, ev[2])
+        elif kind == "move":
+            self._on_raw_xy(md, ev[2], ev[3])
+        elif kind == "tilt":
+            self._on_tilt(md, ev[2])
+
+    def _on_tilt(self, md: ManagedDevice, cid: int) -> None:
+        """ホイールのチルト。倒している間は通知が続くので、続いている間は 1 回の操作にする。"""
+        if self.monitor is not None:
+            self.monitor(f"[{md.name}] チルト: {cid_key(cid)} {cid_label(cid)}")
+            return
+        now = self.clock()
+        first = now - self._tilt_last.get(cid, float("-inf")) > TILT_GAP
+        self._tilt_last[cid] = now
+        binding = self._binding(md, cid)
+        if binding is None or binding.click is NATIVE:
+            # 横取りの設定が切り替わる間に届いた通知。本来の横スクロールを代わりに出す
+            self._do(lambda out: out.scroll(TILT_BUTTONS[cid], 0))
+            return
+        if not first:
+            return
+        self._refresh_app()
+        binding = self._binding(md, cid) or binding
+        self._do(binding.click.trigger)
+        self._log_press(md, cid, f"→ {binding.click.text}")
 
     # --- サムホイール -------------------------------------------------------------
 
@@ -1011,6 +1123,10 @@ class Engine:
                 log.error("設定ファイルを読み込めませんでした（前の設定のまま動きます）: %s", e)
                 return
         log.info("設定を読み込み直しました")
+        if self.elecom is not None:
+            self.elecom.profile = None
+            self._apply_elecom()
+        self._sync_elecom()
         for ch in self.channels.values():
             for md in ch.devices.values():
                 if md.active:
@@ -1072,6 +1188,7 @@ class Engine:
                 "app_settings": self.config.matching_app("", self.current_app),
                 "recent_apps": self.recent_apps,
                 "devices": devices,
+                "elecom": {"running": self.elecom_hook is not None, "devices": self.elecom_devices},
             }
             tmp.write_text(json.dumps(status, ensure_ascii=False, indent=2), "utf-8")
             tmp.replace(self.status_path)
@@ -1101,6 +1218,8 @@ class Engine:
                 self._open_new(ev[1])
             elif kind == "app":
                 self.set_app(ev[1])
+            elif kind == "elecom":
+                self._on_elecom(ev)
             try:
                 ev = self.events.get_nowait()
             except queue.Empty:
@@ -1123,6 +1242,7 @@ class Engine:
             self._app_watcher = AppWatcher(self.app_provider, lambda name: self.events.put(("app", name)))
             self._app_watcher.start()
         self._rescan()
+        self._sync_elecom()
         self._write_status()  # マウスが見つからなくても、動いていることを設定画面に知らせる
         if self._discover is not None:
             threading.Thread(target=self._discovery_loop, daemon=True).start()
@@ -1137,6 +1257,7 @@ class Engine:
     def shutdown(self) -> None:
         if self._app_watcher is not None:
             self._app_watcher.stop()
+        self._stop_elecom()
         for ch in list(self.channels.values()):
             for md in ch.devices.values():
                 self.restore_device(md)

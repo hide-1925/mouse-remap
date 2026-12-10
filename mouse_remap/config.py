@@ -27,6 +27,12 @@ GESTURE_DISTANCE_RANGE = (0.2, 30)  # mm
 GESTURES_SWITCH = "gestures"  # false にすると、そのボタンではジェスチャーを使わない（押したままドラッグできる）
 BUTTON_KEYS = ("click",) + GESTURE_DIRECTIONS + (GESTURES_SWITCH,)
 
+# エレコムのマウス（HUGE PLUS など）。Windows のマウスの操作を横取りして割り当てを変える
+ELECOM = "elecom"
+ELECOM_BUTTONS = ("middle", "back", "forward", "tilt_left", "tilt_right")  # 横取りできるボタン
+ELECOM_KEYS = ("buttons", "app", "dpi")
+ELECOM_DEFAULT_DPI = 1500  # ジェスチャーの距離（mm）を移動量に直すときの、マウスの分解能
+
 
 class ConfigError(Exception):
     pass
@@ -292,6 +298,44 @@ def _app_tables(table: Dict[str, Any], where: str) -> List[tuple]:
     return result
 
 
+def _check_elecom_buttons(table: Any, where: str) -> None:
+    if not isinstance(table, dict):
+        raise ConfigError(f"{where}: テーブルで書いてください")
+    for name in table:
+        cid = cid_from_name(str(name))
+        if cid is None or cid_key(cid) not in ELECOM_BUTTONS:
+            raise ConfigError(f"{where}.{name}: エレコムのマウスで変えられるのは {', '.join(ELECOM_BUTTONS)} です")
+
+
+def _elecom_tables(data: Dict[str, Any]) -> tuple:
+    """[elecom] を読む。(共通の割り当ての元, [(アプリ名, アプリの割り当て)], DPI)"""
+    table = data.get(ELECOM, {})
+    if not isinstance(table, dict):
+        raise ConfigError("elecom: [elecom] の形で書いてください")
+    for key in table:
+        if key not in ELECOM_KEYS:
+            raise ConfigError(f"elecom.{key}: [elecom] に書けるのは {', '.join(ELECOM_KEYS)} です")
+    dpi = _int(table, "dpi", ELECOM_DEFAULT_DPI, ELECOM, 100, 32000)
+    buttons = table.get("buttons", {})
+    _check_elecom_buttons(buttons, "elecom.buttons")
+    base = {k: data[k] for k in ("general", "macros") if k in data}
+    base["buttons"] = normalize_buttons(buttons)
+    apps = []
+    app_tables = table.get("app", {})
+    if not isinstance(app_tables, dict):
+        raise ConfigError('elecom.app: [elecom.app."アプリ名".buttons] の形で書いてください')
+    for name, app in app_tables.items():
+        place = f"elecom.app.{name}"
+        if not isinstance(app, dict):
+            raise ConfigError(f"{place}: テーブルで書いてください")
+        for key in app:
+            if key != "buttons":
+                raise ConfigError(f"{place}.{key}: アプリごとに設定できるのは buttons だけです")
+        _check_elecom_buttons(app.get("buttons", {}), f"{place}.buttons")
+        apps.append((name, {"buttons": normalize_buttons(app.get("buttons", {}))}))
+    return base, apps, dpi
+
+
 class Config:
     """読み込んだ設定。
 
@@ -313,6 +357,7 @@ class Config:
                 raise ConfigError(f"device.{name}: テーブルで書いてください")
             self._overrides.append((name.lower(), _normalized(table), _app_tables(table, f"device.{name}.")))
         self._cache: Dict[tuple, Profile] = {}
+        self._elecom_base, self._elecom_apps, self._elecom_dpi = _elecom_tables(data)
         # 書式の誤りは読み込み時にまとめて検出する
         build_profile(self._base, self.mac)
         for app_name, app in self._apps:
@@ -322,6 +367,8 @@ class Config:
             build_profile(merged, self.mac)
             for app_name, app in self._apps + apps:
                 build_profile(deep_merge(merged, app), self.mac)
+        for app_name in [None] + self.elecom_app_names():
+            self.elecom_profile(app_name)
 
     def app_names(self) -> List[str]:
         names = [n for n, _ in self._apps]
@@ -331,6 +378,46 @@ class Config:
 
     def has_app_settings(self) -> bool:
         return bool(self.app_names())
+
+    # --- エレコムのマウス -----------------------------------------------------------
+
+    def has_elecom(self) -> bool:
+        """[elecom] に、横取りが必要な割り当てがあるか。"""
+        if not isinstance(self.data.get(ELECOM), dict):
+            return False
+        return any(
+            binding.diverted
+            for app in [None] + self.elecom_app_names()
+            for binding in self.elecom_profile(app).buttons.values()
+        )
+
+    def elecom_app_names(self) -> List[str]:
+        return [n for n, _ in self._elecom_apps]
+
+    def matching_elecom_app(self, app_name: Optional[str]) -> Optional[str]:
+        if not app_name:
+            return None
+        for name, _ in self._elecom_apps:
+            if app_name_matches(name, app_name):
+                return name
+        return None
+
+    def elecom_dpi(self) -> int:
+        return self._elecom_dpi
+
+    def elecom_profile(self, app_name: Optional[str] = None) -> Profile:
+        """エレコムのマウスの割り当て。MX Master などの [buttons] とは別で、[elecom.buttons] から作る。
+
+        [general]（ジェスチャーの距離・表示）と [macros] は共通のものを使う。
+        """
+        key = (ELECOM, self.matching_elecom_app(app_name))
+        if key not in self._cache:
+            merged = self._elecom_base
+            for name, table in self._elecom_apps:
+                if name == key[1]:
+                    merged = deep_merge(merged, table)
+            self._cache[key] = build_profile(merged, self.mac)
+        return self._cache[key]
 
     def _merged(self, device_name: str, app_name: Optional[str]) -> Dict[str, Any]:
         merged = self._base

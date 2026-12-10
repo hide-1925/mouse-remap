@@ -138,6 +138,9 @@ def cmd_run(args) -> int:
     from .gesture_display import create_display
 
     engine.app_provider = get_foreground_app
+    from .winmouse import create_hook
+
+    engine.elecom_factory = create_hook  # [elecom] に割り当てがあるときだけ使う（Windows）
     display = create_display()  # Windows のみ。表示するかは設定（show_gesture）で決める
     if display is not None:
         engine.gesture_display = display
@@ -163,6 +166,9 @@ def cmd_monitor(args) -> int:
         return 2
     engine.config_path = None  # 監視中は設定を読み込み直さない
     engine.monitor = lambda msg: print(msg, flush=True)
+    from .winmouse import create_hook
+
+    engine.elecom_factory = create_hook  # エレコムのマウスのボタンも表示する（Windows）
     print("ボタンを押したり、ジェスチャーボタンを押しながらマウスを動かしたりしてください。")
     print("表示された名前（例: gesture, haptic, 0x01A0）を設定ファイルの [buttons] に書けます。Ctrl+C で終了。")
     signal.signal(signal.SIGINT, lambda *_: engine.stop())
@@ -175,6 +181,7 @@ def cmd_list(args) -> int:
     from .hidpp import Bus, Device, Feature, HidppError, RECEIVER_INDEX
     from .transport import Channel, discover
 
+    _print_elecom()
     infos = discover()
     if not infos:
         print("Logitech のレシーバー/マウスが見つかりませんでした。")
@@ -209,6 +216,31 @@ def cmd_list(args) -> int:
             print("   接続中のマウスがありません（マウスを動かして起こしてから、もう一度試してください）")
         ch.close()
     return 0
+
+
+def _print_elecom() -> None:
+    """エレコムのマウス（HID++ ではなく、Windows のマウスの操作を横取りして割り当てる）。"""
+    from .config import ELECOM_BUTTONS
+    from .controls import cid_from_name, cid_label
+    from .winmouse import ELECOM_VID
+
+    try:
+        import hid
+
+        infos = hid.enumerate(ELECOM_VID, 0)
+    except Exception:
+        return
+    names = sorted({(i.get("product_string") or "").strip() or f"PID {i['product_id']:04X}" for i in infos})
+    if not names:
+        return
+    print("■ エレコムのマウス: " + "、".join(names))
+    if not sys.platform.startswith("win"):
+        print("   ボタンの割り当ては Windows だけで使えます")
+    else:
+        print("   設定ファイルの [elecom.buttons] で変えられるボタン:")
+        for key in ELECOM_BUTTONS:
+            print(f"       {key:<16} {cid_label(cid_from_name(key))}")
+    print()
 
 
 def _print_device(dev, n, via_receiver, cid_key, cid_label, Feature, HidppError) -> None:
