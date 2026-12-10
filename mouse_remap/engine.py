@@ -232,6 +232,7 @@ class Engine:
         self.elecom_factory: Optional[Callable[[Callable[[tuple], None]], Any]] = None
         self.elecom_devices: List[str] = []  # つながっているエレコムのマウスの名前
         self._tilt_last: Dict[int, float] = {}
+        self._elecom_announced = False
 
     # --- 外部からの操作 ---------------------------------------------------------
 
@@ -939,6 +940,9 @@ class Engine:
         md = self.elecom
         kind = ev[1]
         if kind == "devices":
+            if list(ev[2]) == self.elecom_devices and self._elecom_announced:
+                return
+            self._elecom_announced = True
             self.elecom_devices = list(ev[2])
             log.info("エレコムのマウス: %s", "、".join(self.elecom_devices) if self.elecom_devices else "見つかりません")
             self._write_status()

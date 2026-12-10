@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -19,6 +20,8 @@ from .gui_macro import build_macro_tab, rename_macro_refs
 from .keyrecord import ask_keystroke, recording, split_spec
 from .config import (
     DIAGONAL_DIRECTIONS,
+    ELECOM,
+    ELECOM_BUTTONS,
     GESTURE_DIRECTIONS,
     GESTURE_DISTANCE_RANGE,
     GESTURES_SWITCH,
@@ -49,6 +52,16 @@ DIRECTION_LABELS = {
 }
 GESTURES_OFF_LABEL = "このボタンではジェスチャーを使わない（押したままドラッグする。CAD など）"
 COMMON_LABEL = "すべてのアプリ（共通）"
+MOUSE_LOGI = "ロジクール（MX Master など）"
+MOUSE_ELECOM = "エレコム（HUGE PLUS など）"
+ELECOM_GESTURE_BUTTONS = ("middle", "back", "forward")  # 押しながらボールを転がすジェスチャーが使えるボタン
+ELECOM_LABELS = {
+    "middle": "ホイールボタン（ホイール押し込み）",
+    "back": "戻るボタン",
+    "forward": "進むボタン",
+    "tilt_left": "ホイール左チルト",
+    "tilt_right": "ホイール右チルト",
+}
 INHERIT_PREFIX = "↩ 共通の設定を使う"
 THUMBWHEEL_MODES = {"native": "横スクロール（標準）", "actions": "下の動作を実行"}
 OWN_PROCESS_NAMES = {"mouse-remap", "mouse-remap.exe", "mouse-remap-gui", "mouse-remap-gui.exe"}
@@ -321,11 +334,64 @@ def button_names(config_data: Dict[str, Any], devices: List[Dict[str, Any]]) -> 
     return list(names.items())
 
 
+def elecom_connected() -> List[str]:
+    """つながっているエレコムのマウスの名前。"""
+    try:
+        import hid
+
+        from .winmouse import ELECOM_VID
+
+        infos = hid.enumerate(ELECOM_VID, 0)
+    except Exception:
+        return []
+    names: List[str] = []
+    for info in infos:
+        name = (info.get("product_string") or "").strip() or f"PID {info.get('product_id', 0):04X}"
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def elecom_button_names() -> List[Tuple[str, bool]]:
+    """エレコムのマウスで変えられるボタン（設定ファイルでの名前, ジェスチャー可）。"""
+    return [(name, name in ELECOM_GESTURE_BUTTONS) for name in ELECOM_BUTTONS]
+
+
+def show_mouse_selector(data: Dict[str, Any], windows: Optional[bool] = None) -> bool:
+    """「マウス」の切り替えを出すか。エレコムのマウスは Windows だけで使える。"""
+    if windows is None:
+        windows = sys.platform.startswith("win")
+    return windows or isinstance(data.get(ELECOM), dict)
+
+
+def _all_native(table: Any) -> bool:
+    if not isinstance(table, dict):
+        return False
+    for value in table.values():
+        if isinstance(value, dict):
+            if not _all_native(value):
+                return False
+        elif value != "native":
+            return False
+    return True
+
+
 def cleaned_for_save(data: Dict[str, Any]) -> Dict[str, Any]:
     result = dict(data)
     for key in ("app", "macros"):
         if not result.get(key):
             result.pop(key, None)
+    elecom = result.get(ELECOM)
+    if isinstance(elecom, dict):
+        elecom = dict(elecom)
+        if not elecom.get("app"):
+            elecom.pop("app", None)
+        if elecom.get("buttons") is not None and _all_native(elecom["buttons"]) and "app" not in elecom:
+            elecom.pop("buttons")  # 何も変えていなければ書かない
+        if elecom:
+            result[ELECOM] = elecom
+        else:
+            result.pop(ELECOM)
     return result
 
 
@@ -520,8 +586,15 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
     notebook.add(macro_tab, text="マクロ")
 
     # --- 設定の対象（共通 / アプリごと） ---
-    target_box = ttk.LabelFrame(buttons_tab, text="設定するアプリ", padding=(10, 6))
+    target_box = ttk.LabelFrame(buttons_tab, text="設定するマウスとアプリ", padding=(10, 6))
     target_box.pack(fill="x", padx=4, pady=(0, 4))
+    mouse_row = ttk.Frame(target_box)
+    ttk.Label(mouse_row, text="マウス").pack(side="left")
+    mouse_cb = ttk.Combobox(mouse_row, state="readonly", width=30, values=[MOUSE_LOGI, MOUSE_ELECOM])
+    mouse_cb.set(MOUSE_LOGI)
+    mouse_cb.pack(side="left", padx=(6, 0))
+    if show_mouse_selector(data):
+        mouse_row.pack(fill="x", pady=(0, 6))
     target_row = ttk.Frame(target_box)
     target_row.pack(fill="x")
     target_cb = ttk.Combobox(target_row, state="readonly", width=40)
@@ -530,6 +603,7 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
     add_btn.pack(side="left", padx=6)
     del_btn = ttk.Button(target_row, text="このアプリの設定を削除")
     del_btn.pack(side="left")
+    probe_btn = ttk.Button(target_row, text="ボタンを調べる…")  # エレコムのマウスのときだけ出す
     target_note = tk.StringVar()
     ttk.Label(target_box, textvariable=target_note, wraplength=800, foreground="#555").pack(anchor="w", pady=(4, 0))
 
@@ -612,10 +686,19 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
             except tk.TclError:
                 pass
 
-    row = 0
-    for name, gesture_capable in button_names(data, devices):
+    def build_rows(names: List[Tuple[str, bool]], labels: Dict[str, str]) -> None:
+        """ボタンの行を作り直す（マウスを切り替えたとき）。"""
+        for child in btn_frame.winfo_children():
+            child.destroy()
+        for table in (button_widgets, gesture_off_vars, diagonal_vars, diagonal_rows, direction_rows):
+            table.clear()
+        row = 0
+        for name, gesture_capable in names:
+            row = build_button_rows(name, gesture_capable, labels, row)
+
+    def build_button_rows(name: str, gesture_capable: bool, labels: Dict[str, str], row: int) -> int:
         cid = cid_from_name(name)
-        label = cid_label(cid) if cid is not None else name
+        label = labels.get(name) or (cid_label(cid) if cid is not None else name)
         widgets: Dict[str, ttk.Combobox] = {}
         ttk.Label(btn_frame, text=label, font=("", 10, "bold")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 2))
         row += 1
@@ -654,6 +737,9 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
                 diagonal_rows[name] += [row_label, cb, rec]
             row += 1
         button_widgets[name] = widgets
+        return row
+
+    build_rows(button_names(data, devices), {})
 
     # --- サムホイール ---
     tw_frame = ttk.LabelFrame(body, text="サムホイール（親指のホイール）", padding=8)
@@ -723,7 +809,8 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
     misc.pack(fill="x", pady=(0, 10))
     ttk.Label(misc, text="ポインターの速さ DPI（0 = 変更しない）").grid(row=0, column=0, sticky="e", padx=6)
     dpi = tk.IntVar(value=int(data.get("pointer", {}).get("dpi", 0)))
-    ttk.Spinbox(misc, from_=0, to=8000, increment=50, textvariable=dpi, width=8).grid(row=0, column=1, sticky="w")
+    dpi_box = ttk.Spinbox(misc, from_=0, to=8000, increment=50, textvariable=dpi, width=8)
+    dpi_box.grid(row=0, column=1, sticky="w")
     ttk.Label(misc, text="ジェスチャーが効き始める距離").grid(row=1, column=0, sticky="e", padx=6)
     general = data.get("general", {})
     pointer_dpi = int(data.get("pointer", {}).get("dpi", 0) or 0)
@@ -754,12 +841,27 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
 
     # --- 対象の切り替え ---
     current: Dict[str, Optional[str]] = {"target": None}  # None = すべてのアプリ（共通）
+    mouse = {"elecom": False}  # 設定しているのがエレコムのマウスか
+
+    def scope_read() -> Dict[str, Any]:
+        """いま設定しているマウスの設定（ロジクールは設定ファイル全体、エレコムは [elecom]）。"""
+        if not mouse["elecom"]:
+            return data
+        table = data.get(ELECOM)
+        return table if isinstance(table, dict) else {}
+
+    def scope_write() -> Dict[str, Any]:
+        if not mouse["elecom"]:
+            return data
+        if not isinstance(data.get(ELECOM), dict):
+            data[ELECOM] = {}
+        return data[ELECOM]
 
     def load_target(target: Optional[str]) -> None:
         """data の値を画面に出す。"""
         app_mode = target is not None
-        common_buttons = data.get("buttons", {})
-        app = data.get("app", {}).get(target, {}) if app_mode else {}
+        common_buttons = scope_read().get("buttons", {})
+        app = scope_read().get("app", {}).get(target, {}) if app_mode else {}
         app_buttons = app.get("buttons", {})
         for name, widgets in button_widgets.items():
             for key, cb in widgets.items():
@@ -799,8 +901,17 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
             widget.state(["disabled"] if app_mode else ["!disabled"])
         set_enabled(wh_frame, not app_mode)
         set_enabled(misc, not app_mode)
+        if mouse["elecom"]:
+            dpi_box.state(["disabled"])
 
-        if app_mode:
+        if mouse["elecom"]:
+            found = elecom_connected()
+            target_note.set(
+                ("エレコムのマウスの割り当てです（Windows のみ）。MX Master などの割り当てとは別に設定します。"
+                 if not app_mode else f"「{target}」を使っているときの、エレコムのマウスの割り当てです。")
+                + (f"\n見つかったマウス: {'、'.join(found)}" if found else "\nエレコムのマウスがまだ見つかりません（つないでから設定画面を開き直してください）。")
+            )
+        elif app_mode:
             target_note.set(
                 f"「{target}」を使っているときの割り当てです。「共通の設定を使う」のままのボタンには、"
                 "共通の割り当てが使われます。スクロールホイールなど全アプリ共通の項目は"
@@ -830,12 +941,22 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
                         values[key] = None  # 使っていない斜めは書かない
                     else:
                         values[key] = value or "native"
-        common_buttons = data.get("buttons", {})
+        common_buttons = scope_read().get("buttons", {})
         for name, var in gesture_off_vars.items():
             screen[name][GESTURES_SWITCH] = gestures_switch_value(
                 bool(var.get()), bool(gestures_off(common_buttons, name)), target is not None
             )
         if target is None:
+            general_screen = {
+                "gesture_distance": round(float(distance.get()), 1),
+                "gesture_threshold": None,  # 古い形式（移動量）は消す
+                "show_gesture": bool(show_gesture.get()),
+            }
+            if mouse["elecom"]:
+                scope = scope_write()
+                scope["buttons"] = merge_buttons(scope.get("buttons", {}), screen)
+                data["general"] = merge_table(data.get("general", {}), general_screen)
+                return
             data["buttons"] = merge_buttons(data.get("buttons", {}), screen)
             data["thumbwheel"] = merge_table(
                 data.get("thumbwheel", {}),
@@ -857,17 +978,16 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
                 wheel_screen[key] = None if v == "keep" else v == "true"
             data["wheel"] = merge_table(data.get("wheel", {}), wheel_screen)
             data["pointer"] = merge_table(data.get("pointer", {}), {"dpi": int(dpi.get())})
-            data["general"] = merge_table(
-                data.get("general", {}),
-                {
-                    "gesture_distance": round(float(distance.get()), 1),
-                    "gesture_threshold": None,  # 古い形式（移動量）は消す
-                    "show_gesture": bool(show_gesture.get()),
-                },
-            )
+            data["general"] = merge_table(data.get("general", {}), general_screen)
         else:
-            app = data.setdefault("app", {}).setdefault(target, {})
+            app = scope_write().setdefault("app", {}).setdefault(target, {})
             buttons = merge_buttons(app.get("buttons", {}), screen)
+            if mouse["elecom"]:
+                if buttons:
+                    app["buttons"] = buttons
+                else:
+                    app.pop("buttons", None)
+                return
             thumb = merge_table(
                 app.get("thumbwheel", {}),
                 {"mode": tw_mode.get() if tw_mode.get() in THUMBWHEEL_MODES else None, "up": up, "down": down},
@@ -879,7 +999,7 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
                     app.pop(key, None)
 
     def refresh_targets(select: Optional[str]) -> None:
-        apps = app_targets(data)
+        apps = app_targets(scope_read())
         target_cb.configure(values=[COMMON_LABEL] + apps)
         target_cb.set(select if select in apps else COMMON_LABEL)
 
@@ -964,14 +1084,14 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
             if not name:
                 hint_var.set("アプリを選ぶか、名前を入力してください。")
                 return
-            existing = next((a for a in app_targets(data) if app_name_matches(a, name)), None)
+            existing = next((a for a in app_targets(scope_read()) if app_name_matches(a, name)), None)
             try:
                 store_target()
             except (ValueError, tk.TclError) as e:
                 messagebox.showerror("入力を確認してください", str(e), parent=dlg)
                 return
             if existing is None:
-                data.setdefault("app", {})[name] = {}
+                scope_write().setdefault("app", {})[name] = {}
                 existing = name
             close()
             refresh_targets(existing)
@@ -1006,11 +1126,103 @@ def run_gui(config_path: Path, notice: Optional[str] = None) -> int:
             f"「{target}」用の割り当てを削除して、共通の割り当てを使うようにしますか？\n（「保存して反映」を押すと確定します）",
         ):
             return
-        data.get("app", {}).pop(target, None)
+        scope_read().get("app", {}).pop(target, None)
         current["target"] = None  # 削除した対象の画面の値は書き戻さない
         refresh_targets(None)
         load_target(None)
 
+    def on_mouse_selected(_event=None) -> None:
+        elecom = mouse_cb.get() == MOUSE_ELECOM
+        if elecom == mouse["elecom"]:
+            return
+        try:
+            store_target()
+        except (ValueError, tk.TclError) as e:
+            messagebox.showerror("入力を確認してください", str(e))
+            mouse_cb.set(MOUSE_ELECOM if mouse["elecom"] else MOUSE_LOGI)
+            return
+        mouse["elecom"] = elecom
+        current["target"] = None
+        if elecom:
+            build_rows(elecom_button_names(), ELECOM_LABELS)
+            tw_frame.pack_forget()
+            wh_frame.pack_forget()
+            probe_btn.pack(side="left", padx=6)
+        else:
+            probe_btn.pack_forget()
+            build_rows(button_names(data, devices), {})
+            tw_frame.pack(fill="x", pady=(0, 10), before=misc)
+            wh_frame.pack(fill="x", pady=(0, 10), before=misc)
+        refresh_targets(None)
+        load_target(None)
+
+    def open_probe() -> None:
+        """エレコムのマウスから届くものを調べる（Fn ボタンを使えるようにするための調査）。"""
+        import queue as queue_mod
+
+        from .cli import probe_path
+        from .elecom_probe import run_probe
+
+        dlg = tk.Toplevel(root)
+        dlg.title("エレコムのマウスのボタンを調べる")
+        dlg.transient(root)
+        frame = ttk.Frame(dlg, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text="30 秒のあいだに、エレコムのマウスのボタン（Fn1〜Fn3・チルトも）を 1 つずつ、ゆっくり押してください。\n"
+            "エレコムの機器から届いたものだけを記録します（ほかのキーボードで打った文字は記録しません）。",
+            justify="left",
+        ).pack(anchor="w")
+        text = tk.Text(frame, width=100, height=26, font=("Consolas", 9) if sys.platform.startswith("win") else None)
+        text.pack(fill="both", expand=True, pady=(8, 8))
+        result_var = tk.StringVar(value="調べています…")
+        ttk.Label(frame, textvariable=result_var, foreground="#1a5fb4", wraplength=700, justify="left").pack(anchor="w")
+        lines: "queue_mod.Queue[Optional[str]]" = queue_mod.Queue()
+        stop = threading.Event()
+        collected: List[str] = []
+
+        def worker() -> None:
+            try:
+                run_probe(30, lines.put, stop)
+            except Exception as e:  # 調査できなくても設定画面は使える
+                lines.put(f"調べられませんでした: {e}")
+            lines.put(None)
+
+        def poll() -> None:
+            try:
+                while True:
+                    line = lines.get_nowait()
+                    if line is None:
+                        finish()
+                        return
+                    collected.append(line)
+                    text.insert("end", line + "\n")
+                    text.see("end")
+            except queue_mod.Empty:
+                pass
+            if dlg.winfo_exists():
+                dlg.after(100, poll)
+
+        def finish() -> None:
+            try:
+                probe_path().parent.mkdir(parents=True, exist_ok=True)
+                probe_path().write_text("\n".join(collected) + "\n", "utf-8")
+                result_var.set(f"終わりました。結果は次のファイルに保存しました（送ってもらえれば Fn ボタンに対応できます）:\n{probe_path()}")
+            except OSError as e:
+                result_var.set(f"終わりました（ファイルには保存できませんでした: {e}）")
+
+        def close() -> None:
+            stop.set()
+            dlg.destroy()
+
+        ttk.Button(frame, text="閉じる", command=close).pack(anchor="e")
+        dlg.protocol("WM_DELETE_WINDOW", close)
+        threading.Thread(target=worker, daemon=True).start()
+        poll()
+
+    probe_btn.configure(command=open_probe)
+    mouse_cb.bind("<<ComboboxSelected>>", on_mouse_selected)
     add_btn.configure(command=add_app)
     del_btn.configure(command=delete_app)
     refresh_targets(None)

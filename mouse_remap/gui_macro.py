@@ -81,7 +81,7 @@ def macro_refs(data: Dict[str, Any], name: str) -> int:
         elif isinstance(value, str) and value.strip() == target:
             count += 1
 
-    for key in ("buttons", "thumbwheel", "app", "device"):
+    for key in ("buttons", "thumbwheel", "app", "device", "elecom"):
         walk(data.get(key))
     return count
 
@@ -104,7 +104,7 @@ def rename_macro_refs(data: Dict[str, Any], old: str, new: Optional[str]) -> Non
                 else:
                     table[key] = "native"
 
-    for key in ("buttons", "thumbwheel", "app", "device"):
+    for key in ("buttons", "thumbwheel", "app", "device", "elecom"):
         if isinstance(data.get(key), dict):
             walk(data[key], key == "app")
 

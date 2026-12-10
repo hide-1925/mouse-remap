@@ -9,6 +9,7 @@ import os
 import queue
 import signal
 import subprocess
+import threading
 import sys
 import time
 from pathlib import Path
@@ -173,6 +174,32 @@ def cmd_monitor(args) -> int:
     print("表示された名前（例: gesture, haptic, 0x01A0）を設定ファイルの [buttons] に書けます。Ctrl+C で終了。")
     signal.signal(signal.SIGINT, lambda *_: engine.stop())
     engine.run()
+    return 0
+
+
+def probe_path() -> Path:
+    return config_dir() / "elecom-probe.txt"
+
+
+def cmd_probe(args) -> int:
+    from .elecom_probe import run_probe
+
+    lines: List[str] = []
+
+    def emit(line: str) -> None:
+        lines.append(line)
+        print(line, flush=True)
+
+    print("エレコムのマウスの各ボタン（Fn1〜Fn3 やチルトも）を、1 つずつゆっくり押してください。")
+    stop = threading.Event()
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    run_probe(args.seconds, emit, stop)
+    try:
+        probe_path().parent.mkdir(parents=True, exist_ok=True)
+        probe_path().write_text("\n".join(lines) + "\n", "utf-8")
+        print(f"\n結果を保存しました: {probe_path()}")
+    except OSError as e:
+        print(f"結果を保存できませんでした: {e}")
     return 0
 
 
@@ -463,6 +490,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("dest", type=Path, nargs="?", help="書き出し先のファイルかフォルダー（省略すると今のフォルダー）")
     p = sub.add_parser("import", help="書き出した設定ファイルを読み込む（いまの設定は .bak に残る）")
     p.add_argument("src", type=Path, help="読み込むファイル")
+    p = sub.add_parser("probe", help="エレコムのマウスから Windows に何が届くか調べる（Fn ボタンの調査用）")
+    p.add_argument("--seconds", type=float, default=30, help="調べる時間（秒）")
     args = parser.parse_args(argv)
     command = args.command or "run"
 
@@ -480,6 +509,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "check": cmd_check,
         "export": cmd_export,
         "import": cmd_import,
+        "probe": cmd_probe,
     }
     try:
         return handlers[command](args)

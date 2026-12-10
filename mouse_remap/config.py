@@ -623,6 +623,14 @@ dpi = 0               # ポインターの速さ（DPI）。0 = 変更しない�
 # [device."MX Master 4".buttons]
 # back = "copy"
 # forward = "paste"
+
+# エレコムのマウス（HUGE PLUS など。Windows のみ）。上の [buttons] とは別に割り当てます。
+# 変えられるのは middle / back / forward / tilt_left / tilt_right です。
+# [elecom.buttons]
+# back = "undo"
+# tilt_left = "prev_tab"
+# [elecom.app."chrome.exe".buttons]
+# back = "prev_tab"
 """
 
 

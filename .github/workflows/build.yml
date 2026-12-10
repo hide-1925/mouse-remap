@@ -226,6 +226,11 @@ jobs:
       - name: ELECOM mouse hook stops assigned buttons only
         if: runner.os == 'Windows'
         run: python scripts/ci_elecom_hook.py
+      - name: ELECOM probe runs
+        if: runner.os == 'Windows'
+        run: |
+          python -m mouse_remap probe --seconds 2
+          python -m mouse_remap list || true
       - name: Gesture display does not take focus
         if: runner.os == 'Windows'
         run: |

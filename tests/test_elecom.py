@@ -303,3 +303,37 @@ class ElecomEngineTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ElecomGuiHelperTest(unittest.TestCase):
+    def test_selector_only_on_windows_or_with_settings(self):
+        from mouse_remap import gui
+
+        self.assertTrue(gui.show_mouse_selector({}, windows=True))
+        self.assertFalse(gui.show_mouse_selector({}, windows=False))
+        self.assertTrue(gui.show_mouse_selector({"elecom": {}}, windows=False))
+
+    def test_gesture_rows_for_buttons_not_tilt(self):
+        from mouse_remap import gui
+
+        names = dict(gui.elecom_button_names())
+        self.assertTrue(names["middle"])
+        self.assertFalse(names["tilt_left"])
+
+    def test_untouched_elecom_section_is_not_saved(self):
+        from mouse_remap import gui
+
+        data = {"buttons": {"back": "copy"}, "elecom": {"buttons": {"back": "native", "middle": {"click": "native"}}}}
+        self.assertNotIn("elecom", gui.cleaned_for_save(data))
+        data["elecom"]["buttons"]["back"] = "undo"
+        self.assertIn("elecom", gui.cleaned_for_save(data))
+        data = {"elecom": {"buttons": {"back": "native"}, "app": {"chrome.exe": {"buttons": {"back": "prev_tab"}}}}}
+        self.assertEqual(gui.cleaned_for_save(data)["elecom"], data["elecom"])
+
+    def test_macro_rename_reaches_elecom(self):
+        from mouse_remap.gui_macro import rename_macro_refs
+
+        data = {"elecom": {"buttons": {"back": "macro:a"}, "app": {"x.exe": {"buttons": {"forward": "macro:a"}}}}}
+        rename_macro_refs(data, "a", None)
+        self.assertEqual(data["elecom"]["buttons"]["back"], "native")
+        self.assertNotIn("forward", data["elecom"]["app"]["x.exe"]["buttons"])
