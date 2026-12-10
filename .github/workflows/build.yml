@@ -220,6 +220,9 @@ jobs:
           from mouse_remap.config import config_dir
           print((config_dir() / "mouse-remap.log").read_text("utf-8"))
           PY
+      - name: Order of mouse hook and raw input (diagnostic)
+        if: runner.os == 'Windows'
+        run: python scripts/ci_hook_order.py
       - name: Gesture display does not take focus
         if: runner.os == 'Windows'
         run: |
